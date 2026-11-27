@@ -227,14 +227,15 @@ class HYV4FlashEngram(nn.Module):
         v = _rms_norm_fp32(v, self.eps) * self.unified_pre_gamma.float()
         inv_sqrt_d = 1.0 / math.sqrt(self.hidden_size)
 
-        out = residual.float().clone()
+        res_f = residual.float()
+        streams = []
         for m in range(self.hc_mult):
             k = self.key_projs[m](x).float()
             k_n = _rms_norm_fp32(k, self.eps) * self.norm_key[m].float()
-            q_n = _rms_norm_fp32(out[:, m, :], self.eps) * self.norm_query[m].float()
+            q_n = _rms_norm_fp32(res_f[:, m, :], self.eps) * self.norm_query[m].float()
             gate = torch.sigmoid((q_n * k_n).sum(dim=-1, keepdim=True) * inv_sqrt_d)
-            out[:, m, :] = out[:, m, :] + gate * (v * self.unified_per_hc_scales[m].float())
-        return out.to(residual.dtype)
+            streams.append(res_f[:, m, :] + gate * (v * self.unified_per_hc_scales[m].float()))
+        return torch.stack(streams, dim=1).to(residual.dtype)
 
 
 class HYV4FlashAttention(MegatronModule):
