@@ -4,6 +4,7 @@ from .glm4 import GLM4Bridge
 from .glm4moe import GLM4MoEBridge
 from .glm4moe_lite import GLM4MoELiteBridge
 from .glm5_next import Glm5NextBridge
+from .hy_v4_flash import HYV4FlashBridge
 from .inkling import InklingBridge
 from .joyai_llm_flash import JoyAILLMFlashBridge
 from .kimi_k3 import KimiK3Bridge
@@ -22,6 +23,7 @@ __all__ = [
     "MimoBridge",
     "DeepseekV32Bridge",
     "Glm5NextBridge",
+    "HYV4FlashBridge",
     "DeepseekV4Bridge",
     "JoyAILLMFlashBridge",
     "InklingBridge",
