@@ -16,33 +16,34 @@ from mbridge.models import DeepseekV3Bridge
 
 
 def _build_engram_mapping() -> dict[str, list[str]]:
+    p = "self_attention_hyper_connection.engram_layer"
     mapping: dict[str, list[str]] = {
-        "engram_layer.multi_head_embedding.embedding.weight": [
+        f"{p}.multi_head_embedding.embedding.weight": [
             "model.layers.{layer_number}.engram_layer.multi_head_embedding.embedding.weight"
         ],
-        "engram_layer.lookup_table": ["model.layers.{layer_number}.engram_layer.lookup_table"],
-        "engram_layer.value_proj.weight": ["model.layers.{layer_number}.engram_layer.value_proj.weight"],
-        "engram_layer.value_proj.bias": ["model.layers.{layer_number}.engram_layer.value_proj.bias"],
-        "engram_layer.unified_pre_gamma": ["model.layers.{layer_number}.engram_layer.unified_pre_gamma"],
+        f"{p}.lookup_table": ["model.layers.{layer_number}.engram_layer.lookup_table"],
+        f"{p}.value_proj.weight": ["model.layers.{layer_number}.engram_layer.value_proj.weight"],
+        f"{p}.value_proj.bias": ["model.layers.{layer_number}.engram_layer.value_proj.bias"],
+        f"{p}.unified_pre_gamma": ["model.layers.{layer_number}.engram_layer.unified_pre_gamma"],
     }
     for h in range(16):
-        mapping[f"engram_layer.lookup_per_head_norms.{h}.weight"] = [
+        mapping[f"{p}.lookup_per_head_norms.{h}.weight"] = [
             f"model.layers.{{layer_number}}.engram_layer.lookup_per_head_norms.{h}.weight"
         ]
     for m in range(4):
-        mapping[f"engram_layer.key_projs.{m}.weight"] = [
+        mapping[f"{p}.key_projs.{m}.weight"] = [
             f"model.layers.{{layer_number}}.engram_layer.key_projs.{m}.weight"
         ]
-        mapping[f"engram_layer.key_projs.{m}.bias"] = [
+        mapping[f"{p}.key_projs.{m}.bias"] = [
             f"model.layers.{{layer_number}}.engram_layer.key_projs.{m}.bias"
         ]
-        mapping[f"engram_layer.norm_key.{m}.weight"] = [
+        mapping[f"{p}.norm_key.{m}.weight"] = [
             f"model.layers.{{layer_number}}.engram_layer.norm_key.{m}.weight"
         ]
-        mapping[f"engram_layer.norm_query.{m}.weight"] = [
+        mapping[f"{p}.norm_query.{m}.weight"] = [
             f"model.layers.{{layer_number}}.engram_layer.norm_query.{m}.weight"
         ]
-        mapping[f"engram_layer.unified_per_hc_scales.{m}"] = [
+        mapping[f"{p}.unified_per_hc_scales.{m}"] = [
             f"model.layers.{{layer_number}}.engram_layer.unified_per_hc_scales.{m}"
         ]
     return mapping
@@ -54,9 +55,9 @@ class HYV4FlashBridge(DeepseekV3Bridge):
         "embedding.word_embeddings.weight": "model.embed_tokens.weight",
         "output_layer.weight": "lm_head.weight",
         "decoder.final_layernorm.weight": "model.norm.weight",
-        "decoder.hc_head.hc_head_fn": "model.hc_head.hc_head_fn",
-        "decoder.hc_head.hc_head_base": "model.hc_head.hc_head_base",
-        "decoder.hc_head.hc_head_scale": "model.hc_head.hc_head_scale",
+        "decoder.hc_head_contraction.hc_head_fn": "model.hc_head.hc_head_fn",
+        "decoder.hc_head_contraction.hc_head_base": "model.hc_head.hc_head_base",
+        "decoder.hc_head_contraction.hc_head_scale": "model.hc_head.hc_head_scale",
     }
 
     _ATTENTION_MAPPING = {
@@ -125,12 +126,12 @@ class HYV4FlashBridge(DeepseekV3Bridge):
     }
 
     _OTHER_MAPPING = {
-        "hc_attn_pre.hc_fn": ["model.layers.{layer_number}.hc_attn_layer.hc_pre.hc_fn"],
-        "hc_attn_pre.hc_base": ["model.layers.{layer_number}.hc_attn_layer.hc_pre.hc_base"],
-        "hc_attn_pre.hc_scale": ["model.layers.{layer_number}.hc_attn_layer.hc_pre.hc_scale"],
-        "hc_mlp_pre.hc_fn": ["model.layers.{layer_number}.hc_mlp_layer.hc_pre.hc_fn"],
-        "hc_mlp_pre.hc_base": ["model.layers.{layer_number}.hc_mlp_layer.hc_pre.hc_base"],
-        "hc_mlp_pre.hc_scale": ["model.layers.{layer_number}.hc_mlp_layer.hc_pre.hc_scale"],
+        "self_attention_hyper_connection.hc_fn": ["model.layers.{layer_number}.hc_attn_layer.hc_pre.hc_fn"],
+        "self_attention_hyper_connection.hc_base": ["model.layers.{layer_number}.hc_attn_layer.hc_pre.hc_base"],
+        "self_attention_hyper_connection.hc_scale": ["model.layers.{layer_number}.hc_attn_layer.hc_pre.hc_scale"],
+        "mlp_hyper_connection.hc_fn": ["model.layers.{layer_number}.hc_mlp_layer.hc_pre.hc_fn"],
+        "mlp_hyper_connection.hc_base": ["model.layers.{layer_number}.hc_mlp_layer.hc_pre.hc_base"],
+        "mlp_hyper_connection.hc_scale": ["model.layers.{layer_number}.hc_mlp_layer.hc_pre.hc_scale"],
         **_build_engram_mapping(),
     }
 

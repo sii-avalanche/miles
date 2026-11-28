@@ -397,7 +397,31 @@ class HYV4FlashAttention(MegatronModule):
         q_bh = q.permute(1, 2, 0, 3)
         k_bh = k.permute(1, 2, 0, 3)
         v_bh = v.permute(1, 2, 0, 3)
-        attn_out = F.scaled_dot_product_attention(q_bh, k_bh, v_bh, is_causal=True)
+
+        # Apply RoPE to the rope slice (last qk_rope_head_dim dims)
+        rope_dim = self.qk_rope_head_dim
+        theta = 10000000.0 if self.is_dsa_layer else 10000.0
+        pos = torch.arange(s, device=q_bh.device, dtype=torch.float32)
+        inv_freq = 1.0 / (theta ** (torch.arange(0, rope_dim, 2, device=q_bh.device, dtype=torch.float32) / rope_dim))
+        freqs = torch.outer(pos, inv_freq)
+        cos = freqs.cos().to(q_bh.dtype)[None, None, :, :]
+        sin = freqs.sin().to(q_bh.dtype)[None, None, :, :]
+
+        def _apply_rope(x_rope: torch.Tensor) -> torch.Tensor:
+            x1, x2 = x_rope[..., ::2], x_rope[..., 1::2]
+            return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1).flatten(-2)
+
+        q_bh = torch.cat([q_bh[..., :-rope_dim], _apply_rope(q_bh[..., -rope_dim:])], dim=-1)
+        k_bh = torch.cat([k_bh[..., :-rope_dim], _apply_rope(k_bh[..., -rope_dim:])], dim=-1)
+
+        # Sliding-window causal mask (window=512) for SWA layers; causal SDPA for DSA layers
+        if self.sliding_window is not None and s > self.sliding_window:
+            idx_q = torch.arange(s, device=q_bh.device)[:, None]
+            idx_k = torch.arange(s, device=q_bh.device)[None, :]
+            swa_mask = (idx_k <= idx_q) & ((idx_q - idx_k) < self.sliding_window)
+            attn_out = F.scaled_dot_product_attention(q_bh, k_bh, v_bh, attn_mask=swa_mask)
+        else:
+            attn_out = F.scaled_dot_product_attention(q_bh, k_bh, v_bh, is_causal=True)
         attn_out = attn_out.permute(2, 0, 1, 3).contiguous().view(s, b, self.num_local_heads * self.v_head_dim)
 
         gate, _ = self.linear_gate(hidden_states)
@@ -609,19 +633,48 @@ class HYV4FlashTransformerLayer(TransformerLayer):
 
 
 def get_hy_v4_flash_spec(args, config: TransformerConfig, vp_stage: Optional[int] = None):
-    """Return the Megatron ModuleSpec for HY4-Flash."""
+    """Return the Megatron TransformerBlockSubmodules spec for HY4-Flash with native 4-stream iHC."""
+    from megatron.core.transformer.transformer_block import (
+        TransformerBlockSubmodules,
+        get_num_layers_to_build,
+    )
+    from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
+    from miles_plugins.models.hy_v4_flash.hyper_connection import (
+        HYV4FlashEngramHyperConnection,
+        HYV4FlashHCHeadContraction,
+        HYV4FlashHyperConnection,
+    )
+
+    config.enable_hyper_connections = True
+    config.num_residual_streams = getattr(config, "hy4_flash_hc_mult", 4)
+
+    num_layers_to_build = get_num_layers_to_build(config, vp_stage=vp_stage)
+    offset = get_transformer_layer_offset(config, vp_stage=vp_stage)
+
     layer_specs = []
-    for layer_idx in range(config.num_layers):
-        mlp_module = HYV4FlashDenseMLP if layer_idx == 0 else HYV4FlashLatentMoE
+    for local_idx in range(num_layers_to_build):
+        global_idx = local_idx + offset
+        mlp_module = HYV4FlashDenseMLP if global_idx == 0 else HYV4FlashLatentMoE
+        attn_hc_module = (
+            HYV4FlashEngramHyperConnection
+            if global_idx in DEFAULT_HY4_FLASH_ENGRAM_LAYERS
+            else HYV4FlashHyperConnection
+        )
         layer_specs.append(
             ModuleSpec(
-                module=HYV4FlashTransformerLayer,
+                module=TransformerLayer,
                 submodules=TransformerLayerSubmodules(
                     input_layernorm=TENorm,
                     self_attention=ModuleSpec(module=HYV4FlashAttention),
+                    self_attention_hyper_connection=ModuleSpec(module=attn_hc_module),
                     pre_mlp_layernorm=TENorm,
                     mlp=ModuleSpec(module=mlp_module),
+                    mlp_hyper_connection=ModuleSpec(module=HYV4FlashHyperConnection),
                 ),
             )
         )
-    return layer_specs
+    return TransformerBlockSubmodules(
+        layer_specs=layer_specs,
+        layer_norm=TENorm,
+        hc_head_contraction=ModuleSpec(module=HYV4FlashHCHeadContraction),
+    )

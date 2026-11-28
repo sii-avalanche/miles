@@ -8,21 +8,21 @@ _DIRECT_TO_HF = {
     "module.module.embedding.word_embeddings.weight": "model.embed_tokens.weight",
     "module.module.output_layer.weight": "lm_head.weight",
     "module.module.decoder.final_layernorm.weight": "model.norm.weight",
-    "module.module.decoder.hc_head.hc_head_fn": "model.hc_head.hc_head_fn",
-    "module.module.decoder.hc_head.hc_head_base": "model.hc_head.hc_head_base",
-    "module.module.decoder.hc_head.hc_head_scale": "model.hc_head.hc_head_scale",
+    "module.module.decoder.hc_head_contraction.hc_head_fn": "model.hc_head.hc_head_fn",
+    "module.module.decoder.hc_head_contraction.hc_head_base": "model.hc_head.hc_head_base",
+    "module.module.decoder.hc_head_contraction.hc_head_scale": "model.hc_head.hc_head_scale",
 }
 
 _LAYER_SIMPLE_TO_HF = {
     "input_layernorm.weight": "input_layernorm.weight",
     "pre_mlp_layernorm.weight": "post_attention_layernorm.weight",
     # iHC
-    "hc_attn_pre.hc_fn": "hc_attn_layer.hc_pre.hc_fn",
-    "hc_attn_pre.hc_base": "hc_attn_layer.hc_pre.hc_base",
-    "hc_attn_pre.hc_scale": "hc_attn_layer.hc_pre.hc_scale",
-    "hc_mlp_pre.hc_fn": "hc_mlp_layer.hc_pre.hc_fn",
-    "hc_mlp_pre.hc_base": "hc_mlp_layer.hc_pre.hc_base",
-    "hc_mlp_pre.hc_scale": "hc_mlp_layer.hc_pre.hc_scale",
+    "self_attention_hyper_connection.hc_fn": "hc_attn_layer.hc_pre.hc_fn",
+    "self_attention_hyper_connection.hc_base": "hc_attn_layer.hc_pre.hc_base",
+    "self_attention_hyper_connection.hc_scale": "hc_attn_layer.hc_pre.hc_scale",
+    "mlp_hyper_connection.hc_fn": "hc_mlp_layer.hc_pre.hc_fn",
+    "mlp_hyper_connection.hc_base": "hc_mlp_layer.hc_pre.hc_base",
+    "mlp_hyper_connection.hc_scale": "hc_mlp_layer.hc_pre.hc_scale",
     # Attention
     "self_attention.linear_q_down_proj.weight": "self_attn.q_a_proj.weight",
     "self_attention.q_layernorm.weight": "self_attn.q_a_layernorm.weight",
@@ -83,11 +83,11 @@ def convert_hy_v4_flash_to_hf(args, name: str, param):
                 (f"{prefix}.mlp.shared_experts.up_proj.weight", up_w),
             ]
 
-        # Engram parameters share identical relative names with HF checkpoint.
-        # When Engram is frozen during RL, callers may skip syncing the 63.5B table.
-        if rest.startswith("engram_layer."):
-            if getattr(args, "hy4_flash_freeze_engram", True) and rest == "engram_layer.multi_head_embedding.embedding.weight":
+        # Engram parameters live under self_attention_hyper_connection.engram_layer.*
+        if rest.startswith("self_attention_hyper_connection.engram_layer."):
+            engram_rest = rest.removeprefix("self_attention_hyper_connection.")
+            if getattr(args, "hy4_flash_freeze_engram", True) and engram_rest == "engram_layer.multi_head_embedding.embedding.weight":
                 return []
-            return [(f"{prefix}.{rest}", param)]
+            return [(f"{prefix}.{engram_rest}", param)]
 
     raise ValueError(f"Unknown HY4-Flash parameter name: {name}")
