@@ -61,8 +61,8 @@ class AvaCoreRollout:
         self.grouped = reward["kind"] in GroupRewardFunction.kinds
         self.reward_fn = conv.structure(reward, GroupRewardFunction if self.grouped else RewardFunction)
         self.turn_reward = bool(scorer and scorer.get("turn_reward") is not None)
-        if self.turn_reward and (args.advantage_estimator != "grpo" or args.loss_type != "policy_loss"):
-            raise ValueError("turn_reward requires GRPO with policy_loss")
+        if self.turn_reward and args.advantage_estimator != "grpo":
+            raise ValueError("turn_reward requires GRPO")
         self.recording = interpolated(self.config["record"]) if "record" in self.config else None
         self.run: asyncio.Task[Run] | None = None
         self.stack = AsyncExitStack()
