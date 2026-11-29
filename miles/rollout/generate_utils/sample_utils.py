@@ -53,7 +53,7 @@ def _merge_sample_pair(a: Sample, b: Sample, tokenizer) -> Sample:
             sample.rollout_log_probs = [0.0] * sample.response_length
 
     def _merge_optional_per_token(field):
-        # Optional OPD per-token lists (teacher_log_probs, opd_reverse_kl): merge like
+        # Optional per-token lists (turn_advantage_offsets, teacher_log_probs, opd_reverse_kl): merge like
         # rollout_log_probs when present (zeros over the injected observation span), else keep None.
         av, bv = getattr(a, field), getattr(b, field)
         if av is None and bv is None:
@@ -156,6 +156,7 @@ def _merge_sample_pair(a: Sample, b: Sample, tokenizer) -> Sample:
             Sample,
             group_index=_merge_equal_value("group_index"),
             index=_merge_equal_value("index"),
+            epoch=_merge_equal_value("epoch"),
             rollout_id=_merge_equal_value("rollout_id"),
             prompt=b.prompt,
             tokens=b.tokens,
@@ -167,6 +168,7 @@ def _merge_sample_pair(a: Sample, b: Sample, tokenizer) -> Sample:
             reward=_merge_equal_value("reward"),
             loss_mask=a.loss_mask + [0] * obs_len + b.loss_mask,
             weight_versions=a.weight_versions + b.weight_versions,
+            turn_advantage_offsets=_merge_optional_per_token("turn_advantage_offsets"),
             rollout_log_probs=a.rollout_log_probs + [0.0] * obs_len + b.rollout_log_probs,
             rollout_topk_token_ids=merge_rollout_topk_logprobs_field(a, b, "rollout_topk_token_ids", obs_len),
             rollout_topk_log_probs=merge_rollout_topk_logprobs_field(a, b, "rollout_topk_log_probs", obs_len),
