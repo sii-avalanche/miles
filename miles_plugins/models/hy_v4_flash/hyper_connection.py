@@ -42,7 +42,7 @@ class HYV4FlashHyperConnection(MegatronModule):
     Input hidden_states has widened shape `[S, B, hc_mult * H]` (Megatron native HC layout).
     """
 
-    def __init__(self, config: TransformerConfig, layer_number: int = 1):
+    def __init__(self, config: TransformerConfig, layer_number: int = 1, **kwargs):
         super().__init__(config)
         self.layer_number = layer_number
         self.layer_id = layer_number - 1
@@ -116,7 +116,7 @@ class HYV4FlashHyperConnection(MegatronModule):
 class HYV4FlashEngramHyperConnection(HYV4FlashHyperConnection):
     """Attention-site iHC on Engram layers [1, 11, 21, 31]: applies frozen Engram before iHC read."""
 
-    def __init__(self, config: TransformerConfig, layer_number: int = 2):
+    def __init__(self, config: TransformerConfig, layer_number: int = 2, **kwargs):
         super().__init__(config, layer_number=layer_number)
         from miles_plugins.models.hy_v4_flash.hy_v4_flash import HYV4FlashEngram
 
@@ -163,7 +163,7 @@ class HYV4FlashEngramHyperConnection(HYV4FlashHyperConnection):
 class HYV4FlashHCHeadContraction(MegatronModule):
     """Model-level iHC output contraction `[S, B, hc_mult * H] -> [S, B, H]` before final RMSNorm."""
 
-    def __init__(self, config: TransformerConfig):
+    def __init__(self, config: TransformerConfig, **kwargs):
         super().__init__(config)
         self.hidden_size = config.hidden_size
         self.hc_mult = getattr(config, "hy4_flash_hc_mult", getattr(config, "num_residual_streams", 4))

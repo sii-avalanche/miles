@@ -250,6 +250,7 @@ class HYV4FlashAttention(MegatronModule):
         attention_type: str = None,
         cp_comm_type: str = None,
         pg_collection=None,
+        **kwargs,
     ):
         super().__init__(config=config)
         if pg_collection is None:
@@ -434,7 +435,7 @@ class HYV4FlashAttention(MegatronModule):
 class HYV4FlashDenseMLP(MegatronModule):
     """Layer-0 dense SwiGLU MLP with sandwich `post_fc2_norm`."""
 
-    def __init__(self, config: TransformerConfig, pg_collection=None):
+    def __init__(self, config: TransformerConfig, pg_collection=None, **kwargs):
         super().__init__(config=config)
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp"])
@@ -480,7 +481,7 @@ class HYV4FlashDenseMLP(MegatronModule):
 class HYV4FlashLatentMoE(MegatronModule):
     """HY4-Flash LatentMoE: router & shared expert on H=3072, 512 routed experts on latent=1536."""
 
-    def __init__(self, config: TransformerConfig, layer_number: int = 2, pg_collection=None):
+    def __init__(self, config: TransformerConfig, layer_number: int = 2, pg_collection=None, **kwargs):
         super().__init__(config=config)
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "ep"])
@@ -603,6 +604,7 @@ class HYV4FlashTransformerLayer(TransformerLayer):
         hidden_dropout: Optional[float] = None,
         pg_collection=None,
         vp_stage: Optional[int] = None,
+        **kwargs,
     ):
         super().__init__(
             config=config,
@@ -611,6 +613,7 @@ class HYV4FlashTransformerLayer(TransformerLayer):
             hidden_dropout=hidden_dropout,
             pg_collection=pg_collection,
             vp_stage=vp_stage,
+            **kwargs,
         )
         layer_id = layer_number - 1
         hc_mult = getattr(config, "hy4_flash_hc_mult", 4)
