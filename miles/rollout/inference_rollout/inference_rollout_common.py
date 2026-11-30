@@ -193,7 +193,7 @@ def compute_sampling_params(
     top_k,
     max_new_tokens,
 ):
-    return dict(
+    params = dict(
         temperature=temperature,
         top_p=top_p,
         top_k=top_k,
@@ -203,10 +203,14 @@ def compute_sampling_params(
         skip_special_tokens=args.rollout_skip_special_tokens,
         no_stop_trim=True,
         spaces_between_special_tokens=False,
-        repeat_min_count=args.rollout_repeat_min_count,
-        repeat_min_length=args.rollout_repeat_min_length,
-        repeat_max_length=args.rollout_repeat_max_length,
     )
+    if args.rollout_repeat_min_count is not None:
+        params["repeat_min_count"] = args.rollout_repeat_min_count
+    if args.rollout_repeat_min_length is not None:
+        params["repeat_min_length"] = args.rollout_repeat_min_length
+    if args.rollout_repeat_max_length is not None:
+        params["repeat_max_length"] = args.rollout_repeat_max_length
+    return params
 
 
 class InferenceRolloutFn(BaseRolloutFn):
