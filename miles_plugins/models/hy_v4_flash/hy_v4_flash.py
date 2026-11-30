@@ -129,20 +129,19 @@ class HYV4FlashCompressedIndexer(nn.Module):
 
         self.query_projection = nn.Linear(q_lora_rank, index_n_heads * index_head_dim, bias=False, dtype=dtype)
         self.token_key_projection = nn.Linear(hidden_size, index_head_dim, bias=False, dtype=dtype)
-        self.token_key_norm = nn.LayerNorm(index_head_dim, eps=eps, dtype=dtype)
+        self.token_key_norm = nn.LayerNorm(index_head_dim, eps=eps, bias=False, dtype=dtype)
         self.head_weight_projection = nn.Linear(hidden_size, index_n_heads, bias=False, dtype=dtype)
 
         # FP32 pooling projections matching checkpoint dtypes
         self.intra_group_ape = nn.Parameter(torch.empty(compress_ratio, index_head_dim, dtype=torch.float32))
         self.key_value_projection = nn.Linear(index_head_dim, index_head_dim, bias=False, dtype=torch.float32)
         self.key_gate_projection = nn.Linear(index_head_dim, index_head_dim, bias=False, dtype=torch.float32)
-        self.key_norm = nn.LayerNorm(index_head_dim, eps=eps, dtype=torch.float32)
+        self.key_norm = nn.LayerNorm(index_head_dim, eps=eps, bias=False, dtype=torch.float32)
         for p in (
             self.intra_group_ape,
             self.key_value_projection.weight,
             self.key_gate_projection.weight,
             self.key_norm.weight,
-            self.key_norm.bias,
         ):
             mark_keep_in_fp32(p)
 
