@@ -99,10 +99,15 @@ class GenerateState(metaclass=SingletonMeta):
             skip_special_tokens=args.rollout_skip_special_tokens,
             no_stop_trim=True,
             spaces_between_special_tokens=False,
-            repeat_min_count=args.rollout_repeat_min_count,
-            repeat_min_length=args.rollout_repeat_min_length,
-            repeat_max_length=args.rollout_repeat_max_length,
         )
+        for key, attr in (
+            ("repeat_min_count", "rollout_repeat_min_count"),
+            ("repeat_min_length", "rollout_repeat_min_length"),
+            ("repeat_max_length", "rollout_repeat_max_length"),
+        ):
+            val = getattr(args, attr, None)
+            if val is not None:
+                self.sampling_params[key] = val
 
         if getattr(args, "sglang_enable_deterministic_inference", False):
             sampling_seed_base = args.rollout_seed
@@ -661,10 +666,15 @@ async def eval_rollout_single_dataset(
         skip_special_tokens=args.rollout_skip_special_tokens,
         no_stop_trim=True,
         spaces_between_special_tokens=False,
-        repeat_min_count=args.rollout_repeat_min_count,
-        repeat_min_length=args.rollout_repeat_min_length,
-        repeat_max_length=args.rollout_repeat_max_length,
     )
+    for key, attr in (
+        ("repeat_min_count", "rollout_repeat_min_count"),
+        ("repeat_min_length", "rollout_repeat_min_length"),
+        ("repeat_max_length", "rollout_repeat_max_length"),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            base_sampling_params[key] = val
 
     tasks = []
     # do multiple samples for eval prompts
