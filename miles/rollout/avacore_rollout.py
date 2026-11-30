@@ -141,12 +141,9 @@ class AvaCoreRollout:
             if self.args.loss_type == "score_centering" and self.args.rollout_sampling_logprobs_mode == "selected":
                 # Selected-mode SC requires the compact wire contract; legacy
                 # JSON candidates are no longer an optional SC transport.
-                if sampling_params.get("return_compact_top_logprobs") is False:
+                if sampling_params.pop("return_compact_top_logprobs", None) is False:
                     raise ValueError("SC requires compact candidate transport")
-                sampling_params = {
-                    **sampling_params,
-                    "return_compact_top_logprobs": True,
-                }
+                replay["return_compact_top_logprobs"] = True
             replay["sampler_logprobs"] = dict(
                 count=self.args.rollout_top_logprobs_num,
                 temperature=self.args.rollout_temperature,
