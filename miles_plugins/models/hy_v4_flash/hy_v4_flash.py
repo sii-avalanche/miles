@@ -208,14 +208,19 @@ class HYV4FlashEngram(nn.Module):
 
     def forward(self, residual: torch.Tensor, hashes: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Apply Engram gated addition to residual [T, hc_mult, H] when hashes [T, n_heads] are provided."""
-        table = self.multi_head_embedding.embedding.weight
+        table = getattr(self, "_cpu_embedding_table", None)
+        if table is None or table.numel() == 0:
+            table = self.multi_head_embedding.embedding.weight
         if hashes is None or table.numel() == 0:
             return residual
 
         # Gather n-gram rows and apply per-head RMSNorm
         valid = hashes >= 0
         safe_idx = hashes.clamp(min=0, max=table.shape[0] - 1).to(torch.long)
-        gathered = table[safe_idx].float()  # [T, n_heads, head_dim]
+        if table.device.type == "cpu":
+            gathered = table[safe_idx.cpu()].to(device=residual.device, dtype=torch.float32, non_blocking=True)
+        else:
+            gathered = table[safe_idx].float()  # [T, n_heads, head_dim]
         gathered = gathered * valid.unsqueeze(-1).float()
         normed_heads = []
         for h in range(self.n_heads):

@@ -209,6 +209,18 @@ def _hide_critic_value_head_from_hf_load(ddp_model):
 
 
 def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str):
+    from miles.utils.hf_utils.config import load_hf_config
+
+    if getattr(load_hf_config(load_path), "model_type", None) == "hy_v4_flash":
+        from miles_plugins.models.hy_v4_flash.checkpoint_loader import load_hy_v4_flash_hf_weights
+
+        logger.info(f"Load HY4-Flash checkpoint from HuggingFace model into Megatron (path={load_path})")
+        load_hy_v4_flash_hf_weights(ddp_model, load_path)
+        if (args.fp16 or args.bf16) and optimizer is not None:
+            assert not args.load_main_params_from_ckpt
+            optimizer.reload_model_params()
+        return 0, 0
+
     assert args.megatron_to_hf_mode == "bridge", "Only bridge mode is supported for loading HF checkpoint"
     from megatron.bridge import AutoBridge
 
