@@ -231,16 +231,25 @@ def _gather_megatron_expert_batch(
         ), f"EP-asymmetric expert batch: {len(names)} params locally vs {len(ep_names)} on a peer rank"
 
     all_gathered: list[list[tuple[str, torch.Tensor]]] = [[] for _ in range(ep.size)]
+    packed_3d_buffers: list[tuple[str, list[torch.Tensor]]] = []
     handles = []
     for i, param in enumerate(etp_gathered):
         buffers = [torch.empty_like(param, device=torch.cuda.current_device()) for _ in range(ep.size)]
         handles.append(dist.all_gather(buffers, param, group=ep.group, async_op=True))
-        for ep_rank, ep_names in enumerate(all_names):
-            all_gathered[ep_rank].append((ep_names[i], buffers[ep_rank]))
+        if names[i].endswith((".experts.gate_up_proj", ".experts.down_proj")) and all(
+            ep_names[i] == names[i] for ep_names in all_names
+        ):
+            packed_3d_buffers.append((names[i], buffers))
+        else:
+            for ep_rank, ep_names in enumerate(all_names):
+                all_gathered[ep_rank].append((ep_names[i], buffers[ep_rank]))
     for handle in handles:
         handle.wait()
 
-    return [named for per_rank in all_gathered for named in per_rank]
+    result = [named for per_rank in all_gathered for named in per_rank]
+    for name, buffers in packed_3d_buffers:
+        result.append((name, torch.cat(buffers, dim=0)))
+    return result
 
 
 def _pack_param_infos_by_size(
@@ -267,9 +276,15 @@ def _partition_expert_infos(
     owners = [owner for owner in range(edp_size) for _ in range(count + (owner < remainder))]
     partitions: list[list[ParamInfo]] = [[] for _ in range(edp_size)]
     for info in param_infos:
-        # The direct converter uses TE grouped weights with global expert IDs.
+        # The direct converter uses TE grouped weights with global expert IDs,
+        # or packed 3D routed expert tensors (e.g. HY4-Flash LatentMoE).
         match = re.search(r"\.weight(\d+)$", info.name)
         if match is None:
+            if info.name.endswith((".experts.gate_up_proj", ".experts.down_proj")):
+                layer_match = re.search(r"\.layers\.(\d+)\.", info.name)
+                owner = (int(layer_match.group(1)) % edp_size) if layer_match else 0
+                partitions[owner].append(info)
+                continue
             raise ValueError(f"Cannot identify the routed expert in {info.name!r}")
         local_expert = int(match.group(1)) % num_local_experts
         partitions[owners[local_expert]].append(info)

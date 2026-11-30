@@ -85,9 +85,9 @@ def convert_hy_v4_flash_to_hf(args, name: str, param):
 
         # Engram parameters live under self_attention_hyper_connection.engram_layer.*
         if rest.startswith("self_attention_hyper_connection.engram_layer."):
-            engram_rest = rest.removeprefix("self_attention_hyper_connection.")
-            if getattr(args, "hy4_flash_freeze_engram", True) and engram_rest == "engram_layer.multi_head_embedding.embedding.weight":
+            if getattr(args, "hy4_flash_freeze_engram", True):
                 return []
+            engram_rest = rest.removeprefix("self_attention_hyper_connection.")
             return [(f"{prefix}.{engram_rest}", param)]
 
     raise ValueError(f"Unknown HY4-Flash parameter name: {name}")
