@@ -151,11 +151,12 @@ class AvaCoreRollout:
                 top_k=self.args.rollout_top_k,
                 mode=self.args.rollout_sampling_logprobs_mode,
             )
-        sampling_params = {
-            k: v
-            for k, v in sampling_params.items()
-            if not (k in ("repeat_min_count", "repeat_min_length", "repeat_max_length") and v is None)
-        }
+        if not sampling_params.get("repeat_min_count"):
+            sampling_params = {
+                k: v
+                for k, v in sampling_params.items()
+                if k not in ("repeat_min_count", "repeat_min_length", "repeat_max_length")
+            }
         try:
             traces = await self.generate_fn(row, sampling_params=sampling_params, **replay)
         except RECOVERABLE_ERRORS as error:

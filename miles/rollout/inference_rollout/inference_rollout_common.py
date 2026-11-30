@@ -204,12 +204,12 @@ def compute_sampling_params(
         no_stop_trim=True,
         spaces_between_special_tokens=False,
     )
-    if args.rollout_repeat_min_count is not None:
+    if getattr(args, "rollout_repeat_min_count", 0):
         params["repeat_min_count"] = args.rollout_repeat_min_count
-    if args.rollout_repeat_min_length is not None:
-        params["repeat_min_length"] = args.rollout_repeat_min_length
-    if args.rollout_repeat_max_length is not None:
-        params["repeat_max_length"] = args.rollout_repeat_max_length
+        if getattr(args, "rollout_repeat_min_length", None) is not None:
+            params["repeat_min_length"] = args.rollout_repeat_min_length
+        if getattr(args, "rollout_repeat_max_length", None) is not None:
+            params["repeat_max_length"] = args.rollout_repeat_max_length
     return params
 
 
