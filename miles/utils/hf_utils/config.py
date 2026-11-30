@@ -110,6 +110,14 @@ def register_hf_config_aliases() -> None:
     except ImportError:
         pass
 
+    try:
+        from sglang.srt.configs.hy_v4_flash import HYV4FlashConfig, HYV4FlashTextConfig
+
+        AutoConfig.register("hy_v4_flash", HYV4FlashConfig, exist_ok=True)
+        AutoConfig.register("hy_v4_flash_text", HYV4FlashTextConfig, exist_ok=True)
+    except ImportError:
+        pass
+
 
 def load_hf_config(
     checkpoint_path: str,
