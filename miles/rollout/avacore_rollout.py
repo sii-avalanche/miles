@@ -40,6 +40,13 @@ __all__ = ["AvaCoreRollout", "generate"]
 logger = logging.getLogger(__name__)
 
 
+class _SandboxRestarted(Exception):
+    retryable = True
+
+
+_INFRA_ERRORS = RECOVERABLE_ERRORS + (_SandboxRestarted,)
+
+
 class AvaCoreRollout:
     def __init__(self, args: Namespace, config: Mapping[str, Any]) -> None:
         os.environ["SGLANG_ROUTER_URL"] = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
@@ -192,14 +199,21 @@ class AvaCoreRollout:
                 top_k=self.args.rollout_top_k,
                 mode=self.args.rollout_sampling_logprobs_mode,
             )
+
+        async def generate_once():
+            traces = await self.generate_fn(row, sampling_params=sampling_params, **replay)
+            if any(trace.metadata.get("termination", {}).get("reason") == "sandbox_restarted" for trace in traces):
+                raise _SandboxRestarted()
+            return traces
+
         try:
             traces = await _retry_infra(
-                lambda: self.generate_fn(row, sampling_params=sampling_params, **replay),
+                generate_once,
                 attempts=self.infra_attempts,
                 sample_index=sample.index,
                 stage="generate",
             )
-        except RECOVERABLE_ERRORS as error:
+        except _INFRA_ERRORS as error:
             logger.warning("AvaCore rollout of sample %s aborted: %r", sample.index, error)
             return None
         if not isinstance(traces, tuple) or not traces or not all(isinstance(t, Trace) for t in traces):
@@ -336,7 +350,7 @@ async def _retry_infra(operation, *, attempts: int, sample_index: int | None, st
     for attempt in range(1, attempts + 1):
         try:
             result = await operation()
-        except RECOVERABLE_ERRORS as error:
+        except _INFRA_ERRORS as error:
             if attempt == attempts or not Retry.should_retry(error):
                 raise
             logger.warning(

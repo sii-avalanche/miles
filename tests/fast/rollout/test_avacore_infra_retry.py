@@ -77,6 +77,37 @@ def test_transient_member_failure_preserves_the_eight_member_group():
     asyncio.run(scenario())
 
 
+def test_confirmed_sandbox_restart_replays_the_member():
+    async def scenario():
+        adapter = _adapter()
+        partial = Trace.from_messages([ChatMessage(role="assistant", content="partial")]).with_metadata(
+            termination={"reason": "sandbox_restarted"}
+        )
+        complete = Trace.from_messages([ChatMessage(role="assistant", content="complete")])
+        adapter.generate_fn.side_effect = [(partial,), (complete,)]
+        result = await adapter.generate(_sample(), {})
+        assert result[0].status == Sample.Status.COMPLETED
+        assert adapter.generate_fn.await_count == 2
+        adapter.reward_fn.evaluate.assert_awaited_once()
+        assert adapter.reward_fn.evaluate.await_args.args[0] == (complete,)
+        assert adapter.finish.await_args.args[2] == (complete,)
+
+    asyncio.run(scenario())
+
+
+def test_normal_timeout_trace_is_not_retried():
+    async def scenario():
+        adapter = _adapter()
+        trace = Trace.from_messages([ChatMessage(role="assistant", content="partial")]).with_metadata(
+            termination={"reason": "timeout"}
+        )
+        adapter.generate_fn.return_value = (trace,)
+        await adapter.generate(_sample(), {})
+        adapter.generate_fn.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
 def test_reward_retry_preserves_the_generated_trace():
     async def scenario():
         adapter = _adapter()
@@ -139,19 +170,19 @@ def test_finish_timeout_is_not_reported_as_infra_budget():
 
 def test_generation_and_reward_share_one_deadline():
     async def scenario():
-        adapter = _adapter(timeout=0.1)
+        adapter = _adapter(timeout=1.0)
         generating = adapter.generate_fn.return_value
         reward_started = asyncio.Event()
         reward_cancelled = asyncio.Event()
 
         async def generate(*args, **kwargs):
-            await asyncio.sleep(0.06)
+            await asyncio.sleep(0.4)
             return generating
 
         async def reward(*args):
             reward_started.set()
             try:
-                await asyncio.sleep(0.06)
+                await asyncio.sleep(0.8)
             except asyncio.CancelledError:
                 reward_cancelled.set()
                 raise
