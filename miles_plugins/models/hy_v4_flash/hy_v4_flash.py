@@ -33,7 +33,11 @@ from megatron.core.transformer.attention_output_gate import apply_attention_outp
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
+from megatron.core.transformer.transformer_layer import (
+    HyperConnectionTransformerLayer,
+    TransformerLayer,
+    TransformerLayerSubmodules,
+)
 
 # 0-indexed DSA layers in the 42-layer HY4-Flash hybrid 1:3 layout:
 # 2x DSA -> 10x (3x SWA -> DSA)
@@ -669,7 +673,7 @@ def get_hy_v4_flash_spec(args, config: TransformerConfig, vp_stage: Optional[int
         )
         layer_specs.append(
             ModuleSpec(
-                module=TransformerLayer,
+                module=HyperConnectionTransformerLayer,
                 submodules=TransformerLayerSubmodules(
                     input_layernorm=TENorm,
                     self_attention=ModuleSpec(module=HYV4FlashAttention),
