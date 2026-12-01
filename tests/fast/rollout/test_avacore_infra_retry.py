@@ -33,7 +33,9 @@ def _adapter(*, attempts=3, timeout=10.0):
     adapter.grouped = False
     adapter.infra_attempts = attempts
     adapter.infra_timeout = timeout
-    adapter.generate_fn = AsyncMock(return_value=(Trace.from_messages([ChatMessage(role="assistant", content="done")]),))
+    adapter.generate_fn = AsyncMock(
+        return_value=(Trace.from_messages([ChatMessage(role="assistant", content="done")]),)
+    )
     adapter.reward_fn = SimpleNamespace(evaluate=AsyncMock(return_value=SimpleNamespace(score=1.0)))
 
     async def finish(sample, row, traces, reward, params, **kwargs):
@@ -125,6 +127,16 @@ def test_cancellation_is_not_retried():
     asyncio.run(scenario())
 
 
+def test_finish_timeout_is_not_reported_as_infra_budget():
+    async def scenario():
+        adapter = _adapter()
+        adapter.finish.side_effect = TimeoutError("finish failed")
+        with pytest.raises(TimeoutError, match="finish failed"):
+            await adapter.generate(_sample(), {})
+
+    asyncio.run(scenario())
+
+
 def test_generation_and_reward_share_one_deadline():
     async def scenario():
         adapter = _adapter(timeout=0.1)
@@ -158,10 +170,18 @@ def test_generation_and_reward_share_one_deadline():
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("retry", [
-    {"attempts": 0}, {"attempts": True}, {"attempts": 2},
-    {"timeout": 0}, {"timeout": float("inf")}, {"timeout": True}, {"typo": 2},
-])
+@pytest.mark.parametrize(
+    "retry",
+    [
+        {"attempts": 0},
+        {"attempts": True},
+        {"attempts": 2},
+        {"timeout": 0},
+        {"timeout": float("inf")},
+        {"timeout": True},
+        {"typo": 2},
+    ],
+)
 def test_invalid_retry_configuration_is_rejected_at_startup(retry):
     with pytest.raises(ValueError, match="infra_retry"):
         AvaCoreRollout(
@@ -190,11 +210,14 @@ def test_real_remote_stream_and_reward_retries_do_not_mix_attempts(monkeypatch):
 
         generator = SimpleNamespace(stream=stream)
         scorer = SimpleNamespace(evaluate=reward)
-        converter = SimpleNamespace(structure=lambda config, family: generator if family is GenerateFunction else scorer)
+        converter = SimpleNamespace(
+            structure=lambda config, family: generator if family is GenerateFunction else scorer
+        )
         monkeypatch.setattr(remote_service, "launch_converter", lambda: converter)
         app = remote_service.create_app("test-only-token", concurrency=8)
         monkeypatch.setattr(
-            RemoteService, "client",
+            RemoteService,
+            "client",
             lambda self, **kwargs: httpx.AsyncClient(transport=httpx.ASGITransport(app=app)),
         )
         service = RemoteService(endpoint="http://test", api_key="test-only-token", timeout=10.0)
@@ -223,19 +246,29 @@ def test_retry_configuration_reaches_the_adapter(monkeypatch):
     assert enabled.infra_attempts == 3
     assert enabled.infra_timeout == 10800
     with pytest.raises(ValueError, match="individual reward"):
-        AvaCoreRollout(args, config | {
-            "reward": {"kind": "remote_group_reward"},
-            "infra_retry": {"attempts": 3, "timeout": 10800},
-        })
+        AvaCoreRollout(
+            args,
+            config
+            | {
+                "reward": {"kind": "remote_group_reward"},
+                "infra_retry": {"attempts": 3, "timeout": 10800},
+            },
+        )
 
 
 def test_model_abort_is_not_retried():
     async def scenario():
         adapter = _adapter()
         adapter.generate_fn.return_value = (
-            Trace.from_messages([ChatMessage(
-                role="assistant", content="", metadata={"finish_reason": {"type": "abort"}},
-            )]),
+            Trace.from_messages(
+                [
+                    ChatMessage(
+                        role="assistant",
+                        content="",
+                        metadata={"finish_reason": {"type": "abort"}},
+                    )
+                ]
+            ),
         )
         result = await adapter.generate(_sample(), {})
         assert result[0].status == Sample.Status.ABORTED
