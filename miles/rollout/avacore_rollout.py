@@ -19,7 +19,7 @@ from ava_core.generate.core import GenerateFunction
 from ava_core.generate.core import Sample as Row
 from ava_core.rewards import RewardFunction
 from ava_core.rewards.core import GroupRewardFunction, Reward
-from ava_core.runner import RECOVERABLE_ERRORS
+from ava_core.runner import RECOVERABLE_ERRORS, Retry
 from ava_core.store.core import Run
 from ava_core.store.postgres import PostgresBackend
 
@@ -46,6 +46,21 @@ class AvaCoreRollout:
         os.environ["HF_CHECKPOINT"] = args.hf_checkpoint
         self.args = args
         self.config = config
+        infra_retry = config.get("infra_retry", {})
+        if set(infra_retry) - {"attempts", "timeout"}:
+            raise ValueError("infra_retry accepts only attempts and timeout")
+        self.infra_attempts = infra_retry.get("attempts", 1)
+        self.infra_timeout = infra_retry.get("timeout")
+        if type(self.infra_attempts) is not int or self.infra_attempts < 1:
+            raise ValueError("infra_retry.attempts must be a positive integer")
+        if self.infra_timeout is not None and (
+            type(self.infra_timeout) not in (int, float)
+            or not isfinite(self.infra_timeout)
+            or self.infra_timeout <= 0
+        ):
+            raise ValueError("infra_retry.timeout must be finite and positive")
+        if self.infra_attempts > 1 and self.infra_timeout is None:
+            raise ValueError("infra_retry requires a total timeout when retries are enabled")
         conv = launch_converter()
         self.generate_fn = conv.structure(interpolated(self.config["generate"]), GenerateFunction)
         reward = interpolated(self.config["reward"])
@@ -59,6 +74,8 @@ class AvaCoreRollout:
                 raise ValueError("Configure turn_reward only once")
             scorer["turn_reward"] = interpolated(config["turn_reward"])
         self.grouped = reward["kind"] in GroupRewardFunction.kinds
+        if self.grouped and (self.infra_attempts > 1 or self.infra_timeout is not None):
+            raise ValueError("infra_retry requires an individual reward")
         self.reward_fn = conv.structure(reward, GroupRewardFunction if self.grouped else RewardFunction)
         self.turn_reward = bool(scorer and scorer.get("turn_reward") is not None)
         if self.turn_reward and args.advantage_estimator != "grpo":
@@ -78,13 +95,30 @@ class AvaCoreRollout:
     ) -> list[Sample]:
         if self.grouped:
             raise ValueError("A group reward scores whole groups; it cannot score a single sample")
+        try:
+            # All generation/scoring attempts share one budget and one sampler slot.
+            async with asyncio.timeout(self.infra_timeout):
+                return await self._generate_sample(sample, sampling_params, evaluation=evaluation)
+        except TimeoutError:
+            logger.warning("AvaCore sample %s exceeded its total infra_retry timeout", sample.index)
+            sample.status = Sample.Status.ABORTED
+            return [sample]
+
+    async def _generate_sample(
+        self, sample: Sample, sampling_params: dict[str, Any], *, evaluation: bool
+    ) -> list[Sample]:
         rolled = await self.rollout(sample, sampling_params, evaluation=evaluation)
         if rolled is None:
             sample.status = Sample.Status.ABORTED
             return [sample]
         row, traces, sampling_params = rolled
         try:
-            reward = await self.reward_fn.evaluate(traces, row)
+            reward = await _retry_infra(
+                lambda: self.reward_fn.evaluate(traces, row),
+                attempts=self.infra_attempts,
+                sample_index=sample.index,
+                stage="reward",
+            )
         except RECOVERABLE_ERRORS as error:
             logger.warning("AvaCore reward of sample %s failed: %r", sample.index, error)
             sample.status = Sample.Status.ABORTED
@@ -158,7 +192,12 @@ class AvaCoreRollout:
                 mode=self.args.rollout_sampling_logprobs_mode,
             )
         try:
-            traces = await self.generate_fn(row, sampling_params=sampling_params, **replay)
+            traces = await _retry_infra(
+                lambda: self.generate_fn(row, sampling_params=sampling_params, **replay),
+                attempts=self.infra_attempts,
+                sample_index=sample.index,
+                stage="generate",
+            )
         except RECOVERABLE_ERRORS as error:
             logger.warning("AvaCore rollout of sample %s aborted: %r", sample.index, error)
             return None
@@ -290,6 +329,29 @@ class AvaCoreRollout:
                     self.failed_writes,
                     error,
                 )
+
+
+async def _retry_infra(operation, *, attempts: int, sample_index: int | None, stage: str):
+    for attempt in range(1, attempts + 1):
+        try:
+            result = await operation()
+        except RECOVERABLE_ERRORS as error:
+            if attempt == attempts or not Retry.should_retry(error):
+                raise
+            logger.warning(
+                "AvaCore sample %s %s retry %s/%s after %s",
+                sample_index,
+                stage,
+                attempt,
+                attempts - 1,
+                getattr(error, "error_type", type(error).__name__),
+            )
+            await asyncio.sleep(min(2 ** (attempt - 1), 8))
+        else:
+            if attempt > 1:
+                logger.info("AvaCore sample %s %s recovered on attempt %s", sample_index, stage, attempt)
+            return result
+    raise AssertionError("infra_retry requires at least one attempt")
 
 
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:
