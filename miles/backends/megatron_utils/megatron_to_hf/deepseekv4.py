@@ -156,7 +156,7 @@ def convert_deepseekv4_to_hf(args, name, param):
 
         elif rest == "input_layernorm.weight":
             return [(f"model.layers.{layer_idx}.input_layernorm.weight", param)]
-        elif rest == "pre_mlp_layernorm.weight":
+        elif rest in ("pre_mlp_layernorm.weight", "mlp.linear_fc1.layer_norm_weight"):
             return [(f"model.layers.{layer_idx}.post_attention_layernorm.weight", param)]
 
         elif rest == "mlp.router.weight":
