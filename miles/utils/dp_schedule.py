@@ -10,6 +10,7 @@ from miles.utils.seqlen_balancing import (
     expand_bins_by_splitting,
     first_fit_decreasing_pack,
     get_seqlen_balanced_partitions,
+    shrink_bins_by_merging,
 )
 
 logger = logging.getLogger(__name__)
@@ -105,15 +106,32 @@ def build_dp_schedule(
                     step_micro_batches = get_seqlen_balanced_partitions(workloads, micro_batch_count, equal_size=False)
             else:
                 step_micro_batches = first_fit_decreasing_pack(step_lengths, max_per_bin)
-            # Grow the micro-batch count to a multiple of align_to by splitting multi-sample micro-batches.
+            # Align the micro-batch count to a multiple of align_to.
+            # Prefer rounding up by splitting multi-sample bins (preserving the max_per_bin cap).
+            # When rounding up exceeds len(step_lengths) (e.g. multi-segment rollouts produce a
+            # sample count not divisible by align_to and most samples are oversized), round down
+            # to the largest multiple of align_to <= len(step_lengths) by merging the smallest bins.
             target = max((len(step_micro_batches) + align_to - 1) // align_to * align_to, align_to)
-            if target != len(step_micro_batches):
-                expand_bins_by_splitting(step_micro_batches, target, step_lengths)
-                assert len(step_micro_batches) == target, (
-                    f"dynamic path: could only produce {len(step_micro_batches)} micro-batches after maximal "
-                    f"splitting; need {target}. step {step_i} has {len(sample_indices)} samples, below the "
+            if target > len(step_lengths):
+                target_down = (len(step_lengths) // align_to) * align_to
+                assert target_down >= align_to, (
+                    f"dynamic path: step {step_i} has {len(sample_indices)} samples, below the "
                     f"alignment threshold ({align_to})."
                 )
+                logger.warning(
+                    f"dynamic path: step {step_i} packed into {len(step_micro_batches)} micro-batches "
+                    f"with {len(sample_indices)} samples; rounding up to {target} exceeds sample count, "
+                    f"merging smallest bins down to {target_down} (align_to={align_to})."
+                )
+                target = target_down
+            if target > len(step_micro_batches):
+                expand_bins_by_splitting(step_micro_batches, target, step_lengths)
+            elif target < len(step_micro_batches):
+                shrink_bins_by_merging(step_micro_batches, target, step_lengths)
+            assert len(step_micro_batches) == target, (
+                f"dynamic path: could only produce {len(step_micro_batches)} micro-batches; "
+                f"need {target} (step {step_i}, {len(sample_indices)} samples, align_to={align_to})."
+            )
         else:
             # Fixed-size chunks of micro_batch_size samples.
             assert args.micro_batch_size is not None

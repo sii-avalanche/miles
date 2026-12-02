@@ -429,6 +429,51 @@ def test_balance_by_flops_singleton_fallback():
             assert len(micro_batch) == 1
 
 
+def test_dynamic_oversized_non_divisible_samples_merges_down():
+    """Multi-segment rollouts can yield N samples not divisible by align_to (e.g. 258 for DP=8)
+    where every sample exceeds max_per_bin. Rounding up to 264 > 258 is impossible; the scheduler
+    must merge the smallest bins down to floor(N / align_to) * align_to = 256."""
+    # 256 rollouts where 2 rollouts emit 2 segments each -> 258 samples, all > max_tokens_per_gpu=8192
+    rollout_indices = [0, 0, 1, 1] + list(range(2, 256))
+    assert len(rollout_indices) == 258
+    total_lengths = [9000 + i * 100 for i in range(258)]
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=8192, balance_data=True)
+    tp = make_tp(dp_size=8)
+
+    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+        args, tp, total_lengths, global_batch_size=256, rollout_indices=rollout_indices
+    )
+
+    assert num_rollouts_per_step == [256]
+    assert nmb == [32]  # 256 / 8 = 32 micro-batches per DP rank
+    assert_invariants(
+        partitions,
+        mbi,
+        nmb,
+        dp_size=8,
+        expected_global_sample_indices=range(258),
+        total_lengths=total_lengths,
+        max_per_bin=None,  # 2 smallest bins were merged over the cap to satisfy alignment
+    )
+    # Exactly 2 micro-batches should have 2 samples (the 4 smallest samples: indices 0, 1, 2, 3),
+    # and the other 254 micro-batches should be singletons.
+    multi_bins = []
+    for r in range(8):
+        for mb in mbi[r]:
+            if len(mb) > 1:
+                multi_bins.append(sorted(partitions[r][i] for i in mb))
+    assert len(multi_bins) == 2
+    assert sorted(idx for b in multi_bins for idx in b) == [0, 1, 2, 3]
+
+
+def test_dynamic_below_alignment_threshold_asserts():
+    """When sample count < align_to (e.g. VPP mb_group pushes align_to above N), fail loudly."""
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+    tp = make_tp(dp_size=2, vpp_size=2, microbatch_group_size_per_vp_stage=4)  # align_to = 8
+    with pytest.raises(AssertionError, match="below the alignment threshold"):
+        build_dp_schedule(args, tp, [20] * 4, global_batch_size=4, rollout_indices=list(range(4)))
+
+
 def test_has_full_schedule_config():
     assert has_full_schedule_config(make_tp())
     assert not has_full_schedule_config({})
