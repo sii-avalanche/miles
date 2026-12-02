@@ -58,7 +58,7 @@ def _convert_to_hf_core(args, model_name, name, param):
         converted_named_tensors = convert_qwen3_5_to_hf(args, name, param)
     elif "qwen2" in model_name or "qwen3" in model_name:
         converted_named_tensors = convert_qwen2_to_hf(args, name, param)
-    elif "deepseekv4" in model_name:
+    elif "deepseekv4" in model_name or "deepseek_v4" in model_name or "n266" in model_name:
         converted_named_tensors = convert_deepseekv4_to_hf(args, name, param)
     elif "inkling" in model_name:
         converted_named_tensors = convert_inkling_to_hf(args, name, param)
