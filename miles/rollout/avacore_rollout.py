@@ -38,13 +38,7 @@ from miles.utils.types import Sample, WeightVersionsPerCall
 __all__ = ["AvaCoreRollout", "generate"]
 
 logger = logging.getLogger(__name__)
-
-
-class _SandboxRestarted(Exception):
-    retryable = True
-
-
-_INFRA_ERRORS = RECOVERABLE_ERRORS + (_SandboxRestarted,)
+MAX_INFRA_ATTEMPTS = 3
 
 
 class AvaCoreRollout:
@@ -53,13 +47,15 @@ class AvaCoreRollout:
         os.environ["HF_CHECKPOINT"] = args.hf_checkpoint
         self.args = args
         self.config = config
-        infra_retry = config.get("infra_retry", {})
-        if set(infra_retry) - {"attempts", "timeout"}:
-            raise ValueError("infra_retry accepts only attempts and timeout")
+        infra_retry = config.get("infra_retry") or {}
         self.infra_attempts = infra_retry.get("attempts", 1)
         self.infra_timeout = infra_retry.get("timeout")
-        if type(self.infra_attempts) is not int or self.infra_attempts < 1:
-            raise ValueError("infra_retry.attempts must be a positive integer")
+        if (
+            set(infra_retry) - {"attempts", "timeout"}
+            or type(self.infra_attempts) is not int
+            or not (1 <= self.infra_attempts <= MAX_INFRA_ATTEMPTS)
+        ):
+            raise ValueError(f"infra_retry.attempts must be an int in [1, {MAX_INFRA_ATTEMPTS}]")
         if self.infra_timeout is not None and (
             type(self.infra_timeout) not in (int, float) or not isfinite(self.infra_timeout) or self.infra_timeout <= 0
         ):
@@ -100,38 +96,51 @@ class AvaCoreRollout:
     ) -> list[Sample]:
         if self.grouped:
             raise ValueError("A group reward scores whole groups; it cannot score a single sample")
+        rolled = None
         deadline = asyncio.timeout(self.infra_timeout)
         try:
-            # All generation/scoring attempts share one budget and one sampler slot.
+            # All generation/scoring attempts share one attempt budget, deadline, and sampler slot.
             async with deadline:
-                return await self._generate_sample(sample, sampling_params, evaluation=evaluation)
+                for attempt in range(1, self.infra_attempts + 1):
+                    reason = None
+                    try:
+                        if rolled is None:
+                            rolled = await self.rollout(sample, sampling_params, evaluation=evaluation)
+                            if rolled is None:
+                                sample.status = Sample.Status.ABORTED
+                                return [sample]
+                            if any(
+                                t.metadata.get("termination", {}).get("reason") == "sandbox_restarted"
+                                for t in rolled[1]
+                            ):
+                                rolled, reason = None, "sandbox_restarted"
+                        if rolled is not None:
+                            row, traces, resolved_params = rolled
+                            reward = await self.reward_fn.evaluate(traces, row)
+                            if attempt > 1:
+                                logger.info("AvaCore sample %s recovered on attempt %d", sample.index, attempt)
+                            break
+                    except RECOVERABLE_ERRORS as error:
+                        if not Retry.should_retry(error):
+                            logger.warning("AvaCore sample %s failed: %r", sample.index, error)
+                            sample.status = Sample.Status.ABORTED
+                            return [sample]
+                        reason = getattr(error, "error_type", type(error).__name__)
+                    if attempt == self.infra_attempts:
+                        logger.warning("AvaCore sample %s aborted after %d attempts: %s", sample.index, attempt, reason)
+                        sample.status = Sample.Status.ABORTED
+                        return [sample]
+                    logger.warning(
+                        "AvaCore sample %s retry %d/%d after %s", sample.index, attempt, self.infra_attempts - 1, reason
+                    )
+                    await asyncio.sleep(min(2 ** (attempt - 1), 8))
         except TimeoutError:
             if not deadline.expired():
                 raise
-            logger.warning("AvaCore sample %s exceeded its total infra_retry timeout", sample.index)
+            logger.warning("AvaCore sample %s exceeded infra_retry timeout", sample.index)
             sample.status = Sample.Status.ABORTED
             return [sample]
-
-    async def _generate_sample(
-        self, sample: Sample, sampling_params: dict[str, Any], *, evaluation: bool
-    ) -> list[Sample]:
-        rolled = await self.rollout(sample, sampling_params, evaluation=evaluation)
-        if rolled is None:
-            sample.status = Sample.Status.ABORTED
-            return [sample]
-        row, traces, sampling_params = rolled
-        try:
-            reward = await _retry_infra(
-                lambda: self.reward_fn.evaluate(traces, row),
-                attempts=self.infra_attempts,
-                sample_index=sample.index,
-                stage="reward",
-            )
-        except RECOVERABLE_ERRORS as error:
-            logger.warning("AvaCore reward of sample %s failed: %r", sample.index, error)
-            sample.status = Sample.Status.ABORTED
-            return [sample]
-        return await self.finish(sample, row, traces, reward, sampling_params, evaluation=evaluation)
+        return await self.finish(sample, row, traces, reward, resolved_params, evaluation=evaluation)
 
     async def generate_group(
         self, group: list[Sample], sampling_params: list[dict[str, Any]], state: Any
@@ -147,7 +156,16 @@ class AvaCoreRollout:
                 else:
                     if sink is not None:
                         sink.gen_start(sample)
-                    rolled = await self.rollout(sample, params, evaluation=False)
+                    try:
+                        rolled = await self.rollout(sample, params, evaluation=False)
+                    except RECOVERABLE_ERRORS as error:
+                        logger.warning("AvaCore rollout of sample %s aborted: %r", sample.index, error)
+                        rolled = None
+                    if rolled is not None and any(
+                        t.metadata.get("termination", {}).get("reason") == "sandbox_restarted" for t in rolled[1]
+                    ):
+                        logger.warning("AvaCore rollout of sample %s aborted: sandbox_restarted", sample.index)
+                        rolled = None
             if sink is not None:
                 sink.attempt_end(sample)
             return rolled
@@ -200,22 +218,7 @@ class AvaCoreRollout:
                 mode=self.args.rollout_sampling_logprobs_mode,
             )
 
-        async def generate_once():
-            traces = await self.generate_fn(row, sampling_params=sampling_params, **replay)
-            if any(trace.metadata.get("termination", {}).get("reason") == "sandbox_restarted" for trace in traces):
-                raise _SandboxRestarted()
-            return traces
-
-        try:
-            traces = await _retry_infra(
-                generate_once,
-                attempts=self.infra_attempts,
-                sample_index=sample.index,
-                stage="generate",
-            )
-        except _INFRA_ERRORS as error:
-            logger.warning("AvaCore rollout of sample %s aborted: %r", sample.index, error)
-            return None
+        traces = await self.generate_fn(row, sampling_params=sampling_params, **replay)
         if not isinstance(traces, tuple) or not traces or not all(isinstance(t, Trace) for t in traces):
             raise TypeError("AvaCore generate must return a nonempty tuple of Trace objects")
         if any(
@@ -346,29 +349,6 @@ class AvaCoreRollout:
                 )
 
 
-async def _retry_infra(operation, *, attempts: int, sample_index: int | None, stage: str):
-    for attempt in range(1, attempts + 1):
-        try:
-            result = await operation()
-        except _INFRA_ERRORS as error:
-            if attempt == attempts or not Retry.should_retry(error):
-                raise
-            logger.warning(
-                "AvaCore sample %s %s retry %s/%s after %s",
-                sample_index,
-                stage,
-                attempt,
-                attempts - 1,
-                getattr(error, "error_type", type(error).__name__),
-            )
-            await asyncio.sleep(min(2 ** (attempt - 1), 8))
-        else:
-            if attempt > 1:
-                logger.info("AvaCore sample %s %s recovered on attempt %s", sample_index, stage, attempt)
-            return result
-    raise AssertionError("infra_retry requires at least one attempt")
-
-
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     state = input.state
     if (rollout := getattr(state, "avacore", None)) is None:
@@ -454,8 +434,7 @@ def filled(
             chunks
         ), "Internal error: routing replay enabled but no routed experts returned. Perhaps some traces are not generated by the configured generate function."
         routed = np.frombuffer(
-            b"".join(chunk if isinstance(chunk, bytes) else pybase64.b64decode(chunk) for chunk in chunks),
-            dtype=np.int32,
+            b"".join(chunk if isinstance(chunk, bytes) else pybase64.b64decode(chunk) for chunk in chunks), dtype=np.int32
         )
         row = args.num_layers * args.moe_router_topk
         if routed.size == length * row:
