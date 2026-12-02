@@ -110,12 +110,18 @@ class PackedSeqParamsWithHostCuSeqlens(PackedSeqParams):
 
 def get_packed_seq_params(batch: dict[str, torch.Tensor], args: Namespace) -> PackedSeqParams:
     if args.qkv_format == "thd":
+        cp_partition_mode = (
+            "contiguous"
+            if getattr(args, "allgather_cp", False)
+            else getattr(args, "cp_partition_mode", "zigzag")
+        )
         packed_seq_params = PackedSeqParamsWithHostCuSeqlens(
             cu_seqlens_q=batch["cu_seqlens"],
             cu_seqlens_kv=batch["cu_seqlens"],
             max_seqlen_q=batch["max_seqlen"],
             max_seqlen_kv=batch["max_seqlen"],
             qkv_format="thd",
+            cp_partition_mode=cp_partition_mode,
             cu_seqlens_host=batch["cu_seqlens_host"],
         )
         batch["packed_seq_params"] = packed_seq_params
