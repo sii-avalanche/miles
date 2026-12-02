@@ -227,19 +227,6 @@ def expand_bins_by_splitting(bins: list[list[int]], target_count: int, lengths) 
         bins.append(right)
 
 
-def shrink_bins_by_merging(bins: list[list[int]], target_count: int, lengths) -> None:
-    """Shrink ``bins`` in place to ``target_count`` by repeatedly merging the two smallest bins."""
-    while len(bins) > target_count and len(bins) >= 2:
-        smallest_two = heapq.nsmallest(
-            2,
-            ((sum(lengths[i] for i in b), idx) for idx, b in enumerate(bins)),
-        )
-        idx1, idx2 = smallest_two[0][1], smallest_two[1][1]
-        keep, drop = (idx1, idx2) if idx1 < idx2 else (idx2, idx1)
-        bins[keep] = bins[keep] + bins[drop]
-        bins.pop(drop)
-
-
 def get_reverse_idx(idx_map):
     reverse_idx_map = copy.deepcopy(idx_map)
 
