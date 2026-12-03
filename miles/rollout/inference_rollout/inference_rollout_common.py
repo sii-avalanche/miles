@@ -49,6 +49,11 @@ class GenerateState:
         )
 
         self.generate_function = load_generate_function(args.custom_generate_function_path) or generate
+        self.avacore = None
+        if getattr(args, "avacore_config", None) is not None:
+            from miles.rollout.avacore_rollout import AvaCoreRollout
+
+            self.avacore = AvaCoreRollout(args, args.avacore_config)
 
         self.reset()
 
@@ -154,11 +159,24 @@ async def generate_and_rm_group(
 
     log_prefix = f"[group indices={[getattr(s, 'index', '?') for s in group]}]"
     logger.debug(f"{log_prefix} Starting group with {len(group)} samples")
-    tasks = []
-    for idx, sample in enumerate(group):
+    member_sampling_params = []
+    for idx in range(len(group)):
         current_sampling_params = sampling_params.copy()
         if getattr(args, "sglang_enable_deterministic_inference", False):
             current_sampling_params["sampling_seed"] = args.rollout_seed + idx
+        member_sampling_params.append(current_sampling_params)
+
+    if getattr(state, "avacore", None) is not None and state.avacore.grouped:
+        return await state.avacore.generate_group(
+            group,
+            member_sampling_params,
+            state,
+            evaluation=evaluation,
+            sample_done_callback=sample_done_callback,
+        )
+
+    tasks = []
+    for sample, current_sampling_params in zip(group, member_sampling_params, strict=True):
         task = asyncio.create_task(generate_and_rm(state, sample, current_sampling_params, evaluation=evaluation))
         if sample_done_callback is not None:
             # fires on success, exception, and cancellation, so in-flight accounting is conserved

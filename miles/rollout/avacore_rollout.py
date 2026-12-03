@@ -142,69 +142,80 @@ class AvaCoreRollout:
         return await self.finish(sample, row, traces, reward, resolved_params, evaluation=evaluation)
 
     async def generate_group(
-        self, group: list[Sample], sampling_params: list[dict[str, Any]], state: Any
+        self,
+        group: list[Sample],
+        sampling_params: list[dict[str, Any]],
+        state: Any,
+        *,
+        evaluation: bool = False,
+        sample_done_callback: Any = None,
     ) -> list[list[Sample]] | list[Sample]:
-        sink = TrajectoryLifecycle().sink
+        sink = None if evaluation else TrajectoryLifecycle().sink
+        semaphore = getattr(state, "semaphore", None) or state.generate_fn_semaphore
 
         async def member(sample: Sample, params: dict[str, Any]) -> tuple[Row, tuple[Trace, ...], dict] | None:
-            if sink is not None:
-                sink.attempt_start(sample)
-            rolled = None
-            async with state.semaphore:
-                if not state.aborted:
-                    if sink is not None:
-                        sink.gen_start(sample)
-                    deadline = asyncio.timeout(self.infra_timeout)
-                    try:
-                        async with deadline:
-                            for attempt in range(1, self.infra_attempts + 1):
-                                if state.aborted:
-                                    break
-                                reason = None
-                                try:
-                                    candidate = await self.rollout(sample, params, evaluation=False)
-                                    if candidate is None:
+            try:
+                if sink is not None:
+                    sink.attempt_start(sample)
+                rolled = None
+                async with semaphore:
+                    if not state.aborted:
+                        if sink is not None:
+                            sink.gen_start(sample)
+                        deadline = asyncio.timeout(self.infra_timeout)
+                        try:
+                            async with deadline:
+                                for attempt in range(1, self.infra_attempts + 1):
+                                    if state.aborted:
                                         break
-                                    if any(
-                                        t.metadata.get("termination", {}).get("reason") == "sandbox_restarted"
-                                        for t in candidate[1]
-                                    ):
-                                        reason = "sandbox_restarted"
-                                    else:
-                                        rolled = candidate
-                                        if attempt > 1:
-                                            logger.info(
-                                                "AvaCore sample %s recovered on attempt %d", sample.index, attempt
-                                            )
+                                    reason = None
+                                    try:
+                                        candidate = await self.rollout(sample, params, evaluation=evaluation)
+                                        if candidate is None:
+                                            break
+                                        if any(
+                                            t.metadata.get("termination", {}).get("reason") == "sandbox_restarted"
+                                            for t in candidate[1]
+                                        ):
+                                            reason = "sandbox_restarted"
+                                        else:
+                                            rolled = candidate
+                                            if attempt > 1:
+                                                logger.info(
+                                                    "AvaCore sample %s recovered on attempt %d", sample.index, attempt
+                                                )
+                                            break
+                                    except RECOVERABLE_ERRORS as error:
+                                        if not Retry.should_retry(error):
+                                            logger.warning("AvaCore rollout of sample %s failed: %r", sample.index, error)
+                                            break
+                                        reason = getattr(error, "error_type", type(error).__name__)
+                                    if attempt == self.infra_attempts:
+                                        logger.warning(
+                                            "AvaCore sample %s aborted after %d attempts: %s",
+                                            sample.index,
+                                            attempt,
+                                            reason,
+                                        )
                                         break
-                                except RECOVERABLE_ERRORS as error:
-                                    if not Retry.should_retry(error):
-                                        logger.warning("AvaCore rollout of sample %s failed: %r", sample.index, error)
-                                        break
-                                    reason = getattr(error, "error_type", type(error).__name__)
-                                if attempt == self.infra_attempts:
                                     logger.warning(
-                                        "AvaCore sample %s aborted after %d attempts: %s",
+                                        "AvaCore sample %s retry %d/%d after %s",
                                         sample.index,
                                         attempt,
+                                        self.infra_attempts - 1,
                                         reason,
                                     )
-                                    break
-                                logger.warning(
-                                    "AvaCore sample %s retry %d/%d after %s",
-                                    sample.index,
-                                    attempt,
-                                    self.infra_attempts - 1,
-                                    reason,
-                                )
-                                await asyncio.sleep(min(2 ** (attempt - 1), 8))
-                    except TimeoutError:
-                        if not deadline.expired():
-                            raise
-                        logger.warning("AvaCore sample %s exceeded infra_retry timeout", sample.index)
-            if sink is not None:
-                sink.attempt_end(sample)
-            return rolled
+                                    await asyncio.sleep(min(2 ** (attempt - 1), 8))
+                        except TimeoutError:
+                            if not deadline.expired():
+                                raise
+                            logger.warning("AvaCore sample %s exceeded infra_retry timeout", sample.index)
+                if sink is not None:
+                    sink.attempt_end(sample)
+                return rolled
+            finally:
+                if sample_done_callback is not None:
+                    sample_done_callback()
 
         rolled = await asyncio.gather(
             *(member(sample, params) for sample, params in zip(group, sampling_params, strict=True))
@@ -260,7 +271,7 @@ class AvaCoreRollout:
         return list(
             await asyncio.gather(
                 *(
-                    self.finish(sample, row, traces, reward, params, evaluation=False)
+                    self.finish(sample, row, traces, reward, params, evaluation=evaluation)
                     for sample, (row, traces, params), reward in zip(group, rolled, rewards, strict=True)
                 )
             )
