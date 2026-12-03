@@ -24,6 +24,7 @@ from ava_core.store.core import Run
 from ava_core.store.postgres import PostgresBackend
 
 from miles.rollout.avacore_vision import training_images
+from miles.ray.rollout.gar import resolve_gar_reward_and_factor
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.generate_utils.rollout_topk_logprobs import (
     append_rollout_topk_logprobs,
@@ -67,9 +68,9 @@ class AvaCoreRollout:
         reward = interpolated(self.config["reward"])
         # AvaTrain passes the full TOML. Forward the legacy top-level table
         # to the audited scorer, including when it runs in the remote service.
-        scorer = reward.get("reward") if reward["kind"] == "remote_reward" else reward
+        scorer = reward.get("reward") if reward["kind"] in ("remote_reward", "remote_group_reward") else reward
         if "turn_reward" in config:
-            if not scorer or scorer["kind"] not in ("audited", "avaaudit"):
+            if not scorer or scorer["kind"] not in ("audited", "avaaudit", "audited_group"):
                 raise ValueError("turn_reward requires an audited reward")
             if "turn_reward" in scorer:
                 raise ValueError("Configure turn_reward only once")
@@ -248,6 +249,12 @@ class AvaCoreRollout:
             from ava_core.rewards.audited import resolve_turn_scores
 
             turn_scores = await asyncio.to_thread(resolve_turn_scores, traces, reward.metadata["audit"])
+        effective_score = reward.score
+        gar_factor = None
+        if not evaluation and getattr(self.args, "use_gar_redistribution", False):
+            base_component = (reward.components or {}).get("base") if hasattr(reward, "components") else None
+            base_score = getattr(base_component, "score", None)
+            effective_score, gar_factor = resolve_gar_reward_and_factor(reward.score, base_score)
         owned: set[Trace] = set()
         samples = []
         for trace in conversation_tips(traces):
@@ -255,13 +262,17 @@ class AvaCoreRollout:
             if any(not node.segments for node in generated):
                 raise ValueError("Training requires token-level segments for every generated turn")
             if generated - owned:
+                member_sample = copy.deepcopy(sample)
+                if gar_factor is not None:
+                    member_sample.metadata = dict(member_sample.metadata or {})
+                    member_sample.metadata["gar_quality_factor"] = gar_factor
                 samples.append(
                     await asyncio.to_thread(
                         filled,
                         self.args,
-                        copy.deepcopy(sample),
+                        member_sample,
                         trace,
-                        reward.score,
+                        effective_score,
                         owned=set(owned),
                         turn_scores=turn_scores,
                         evaluation=evaluation,
