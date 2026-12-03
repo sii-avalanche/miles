@@ -41,6 +41,7 @@ from miles.utils.object_store_config import (
 )
 from miles.utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_args
 from miles.utils.run_uuid import RUN_UUID_LENGTH, generate_run_uuid, validate_run_uuid
+from miles.backends.training_utils.loss.hub.turn_credit import validate_turn_credit_args
 from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
 from miles.utils.workers.argv_utils import with_relax_parser_required_args, with_suppressed_parser_help
@@ -1817,6 +1818,50 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 action="store_false",
                 dest="rewards_normalization",
                 help="Disable rewards normalization",
+            )
+            parser.add_argument(
+                "--turn-reward-mode",
+                type=str,
+                default="multiplicative",
+                choices=["multiplicative", "additive", "additive_no_zero_pos"],
+                help="How turn_advantage_weights combine with outcome advantages.",
+            )
+            parser.add_argument(
+                "--turn-reward-center",
+                action="store_true",
+                default=False,
+                help="Zero-mean center turn_advantage_weights over active generated tokens per trajectory.",
+            )
+            parser.add_argument(
+                "--turn-reward-length-norm",
+                type=str,
+                default="none",
+                choices=["none", "sqrt", "inv"],
+                help="Down-weight long scored turns/spans above --turn-reward-length-ref tokens.",
+            )
+            parser.add_argument(
+                "--turn-reward-length-ref",
+                type=float,
+                default=256.0,
+                help="Reference turn/span token length for --turn-reward-length-norm.",
+            )
+            parser.add_argument(
+                "--turn-reward-l1-cap",
+                type=float,
+                default=None,
+                help="Cap mean absolute turn credit per active generated token within each trajectory.",
+            )
+            parser.add_argument(
+                "--turn-reward-anneal-start-step",
+                type=int,
+                default=0,
+                help="Rollout step at which linear turn-reward annealing begins.",
+            )
+            parser.add_argument(
+                "--turn-reward-anneal-end-step",
+                type=int,
+                default=None,
+                help="Rollout step at which linear turn-reward annealing reaches 0.0.",
             )
             parser.add_argument(
                 "--use-rollout-entropy",
@@ -4109,6 +4154,7 @@ def miles_validate_args(args):
         validate_skip_actor_forward_only(args)
 
     validate_score_centering_args(args)
+    validate_turn_credit_args(args)
 
     _maybe_apply_dumper_overrides(args)
 
