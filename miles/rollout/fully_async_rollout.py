@@ -208,6 +208,13 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         target_data_size = args.rollout_batch_size
         data: list[Group] = []
         do_print = True
+        self._output.report_pool(
+            "batch_start",
+            rollout_id=input.rollout_id,
+            trainer_model_id=input.trainer_model_id,
+            batch_groups=0,
+            batch_target_groups=target_data_size,
+        )
 
         while len(data) < target_data_size:
             entry = await self._next_group(
@@ -226,6 +233,12 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                 do_print = False
 
             data.append(entry.group)
+            self._output.report_pool(
+                "batch_progress",
+                rollout_id=input.rollout_id,
+                trainer_model_id=input.trainer_model_id,
+                batch_groups=len(data),
+            )
 
         sample = first_sample(data[-1])
         logger.info(
@@ -240,7 +253,12 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         if self._sample_filter is not None:
             self._sample_filter(args, data)
 
-        self._output.report_pool("batch_ready", rollout_id=input.rollout_id, trainer_model_id=input.trainer_model_id)
+        self._output.report_pool(
+            "batch_ready",
+            rollout_id=input.rollout_id,
+            trainer_model_id=input.trainer_model_id,
+            batch_groups=len(data),
+        )
         return RolloutFnTrainOutput(samples=data, metrics=self._output.get_metrics(input.trainer_model_id))
 
     def _recycle(self, prompt_group: list[Sample]) -> None:

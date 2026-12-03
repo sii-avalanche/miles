@@ -217,6 +217,12 @@ class AvaCoreRollout:
                 top_k=self.args.rollout_top_k,
                 mode=self.args.rollout_sampling_logprobs_mode,
             )
+        if not sampling_params.get("repeat_min_count"):
+            sampling_params = {
+                k: v
+                for k, v in sampling_params.items()
+                if k not in ("repeat_min_count", "repeat_min_length", "repeat_max_length")
+            }
 
         traces = await self.generate_fn(row, sampling_params=sampling_params, **replay)
         if not isinstance(traces, tuple) or not traces or not all(isinstance(t, Trace) for t in traces):
@@ -289,7 +295,8 @@ class AvaCoreRollout:
             store.rl_run(
                 model=self.recording["model"],
                 run=self.recording["run"],
-                collection=Path(self.args.prompt_data).stem,
+                collection=self.recording.get("collection", Path(self.args.prompt_data).stem),
+                collection_version=self.recording.get("collection_version"),
                 sampling_params=sampling_params,
                 config=self.config,
                 schema=Schema(),

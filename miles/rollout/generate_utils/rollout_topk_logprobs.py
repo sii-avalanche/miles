@@ -55,8 +55,11 @@ def append_rollout_topk_logprobs(
     support_mode = sampling_logprobs_mode == "support"
     field = "output_token_sampling_logprobs" if support_mode else "output_top_logprobs"
     payload = meta.get(field)
-    if not support_mode and isinstance(payload, dict):
-        ids, logps = _decode_binary_candidates(payload, n, k)
+    if isinstance(payload, dict):
+        if support_mode:
+            ids, logps = _decode_binary_support_candidates(meta.get("output_token_sampling_mask"), payload, n, k)
+        else:
+            ids, logps = _decode_binary_candidates(payload, n, k)
         for name, values in (("rollout_topk_token_ids", ids), ("rollout_topk_log_probs", logps)):
             previous = getattr(sample, name)
             setattr(sample, name, values if previous is None else np.concatenate((previous, values)))
@@ -167,4 +170,54 @@ def _decode_binary_candidates(payload, rows: int, width: int):
         raise ValueError("Invalid binary candidate values")
     if np.any((ids == -1) & ~np.isneginf(logps)):
         raise ValueError("Invalid binary candidate padding")
+    return ids, logps
+
+
+def _decode_binary_support_candidates(mask_payload, logprobs_payload, rows: int, width: int):
+    if (
+        not isinstance(mask_payload, Mapping)
+        or mask_payload.get("version") != 1
+        or logprobs_payload.get("version") != 1
+        or mask_payload.get("num_rows") != rows
+        or logprobs_payload.get("num_rows") != rows
+        or logprobs_payload.get("mode") != "support"
+    ):
+        raise ValueError("Unsupported binary support candidate version, mode, or row count")
+    lengths_raw = mask_payload.get("lengths_i32_le")
+    ids_raw = mask_payload.get("ids_i32_le")
+    logps_raw = logprobs_payload.get("logps_f32_le")
+    if not (isinstance(lengths_raw, bytes) and isinstance(ids_raw, bytes) and isinstance(logps_raw, bytes)):
+        raise ValueError("Binary support candidate arrays must be bytes")
+    if len(lengths_raw) != rows * 4:
+        raise ValueError("Binary support lengths byte length mismatch")
+
+    ids = np.full((rows, width), -1, dtype=np.int32)
+    logps = np.full((rows, width), -np.inf, dtype=np.float32)
+    if rows == 0:
+        if len(ids_raw) != 0 or len(logps_raw) != 0:
+            raise ValueError("Binary support candidate arrays must be empty when rows == 0")
+        return ids, logps
+
+    lengths = np.frombuffer(lengths_raw, dtype="<i4")
+    if np.any(lengths < 0):
+        raise ValueError("Invalid negative binary support length")
+    if np.any(lengths > width):
+        raise ValueError("Rollout top-k logprobs sampling support exceeds --rollout-top-logprobs-num")
+    total = int(lengths.sum(dtype=np.int64))
+    if len(ids_raw) != total * 4 or len(logps_raw) != total * 4:
+        raise ValueError("Binary support candidate byte length mismatch")
+
+    if total > 0:
+        flat_ids = np.frombuffer(ids_raw, dtype="<i4")
+        flat_logps = np.frombuffer(logps_raw, dtype="<f4")
+        if np.any(flat_ids < 0) or np.isnan(flat_logps).any() or np.isposinf(flat_logps).any():
+            raise ValueError("Invalid binary support candidate values")
+        row_idx = np.repeat(np.arange(rows, dtype=np.int64), lengths)
+        starts = np.empty(rows, dtype=np.int64)
+        starts[0] = 0
+        if rows > 1:
+            np.cumsum(lengths[:-1], out=starts[1:])
+        col_idx = np.arange(total, dtype=np.int64) - np.repeat(starts, lengths)
+        ids[row_idx, col_idx] = flat_ids
+        logps[row_idx, col_idx] = flat_logps
     return ids, logps

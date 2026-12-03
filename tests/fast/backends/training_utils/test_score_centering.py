@@ -332,6 +332,8 @@ def test_tiny_tails_and_padding_are_finite_and_detached(mode: str) -> None:
         "sc_rollout_head_mass": metrics.rollout_head_mass,
         "sc_tail_ratio": metrics.tail_ratio,
         "sc_importance_weight": metrics.importance_weight,
+        "sc_state_kl": metrics.state_kl,
+        "sc_state_kl_masked": metrics.state_kl_masked,
     }
     assert list(logged) == list(expected)
     assert all(logged[key] is value and not value.requires_grad for key, value in expected.items())
@@ -393,3 +395,87 @@ def test_state_kl_helper_matches_head_plus_tail_kl() -> None:
     torch.testing.assert_close(actual, torch.tensor([0.0, 0.7 * math.log(8.0)]), atol=1e-5, rtol=1e-5)
     # Inactive tokens always report 0.0 KL.
     torch.testing.assert_close(_state_kl(p_head, q_head, head_mask, torch.tensor([True, False])), torch.zeros(2))
+
+
+def test_state_kl_mask_masks_high_kl_states_independently_of_sampled_action() -> None:
+    # State 0: on-policy (KL = 0); State 1: large shift between rollout q and trainer p.
+    q_probs = torch.tensor([[0.6, 0.3], [0.8, 0.1]], dtype=torch.float32)
+    p_probs = torch.tensor([[0.6, 0.3], [0.1, 0.8]], dtype=torch.float32)
+    head_mask = torch.ones((2, 2), dtype=torch.bool)
+    p_head = p_probs.log().clone().requires_grad_(True)
+    q_head = q_probs.log()
+    advantages = torch.tensor([1.0, -1.0], dtype=torch.float32)
+
+    # Sample action 0 vs action 1 on the same states: state_kl and state_kl_masked must be identical.
+    loss_a0, metrics_a0 = score_centering_loss(
+        ScoreCenteringInputs(
+            train_log_probs=p_head[:, 0],
+            train_head_log_probs=p_head,
+            rollout_log_probs=q_head[:, 0],
+            rollout_head_log_probs=q_head,
+            head_mask=head_mask,
+            advantages=advantages,
+            mode="tis",
+            state_kl_mask_threshold=0.5,
+        )
+    )
+    loss_a0.sum().backward()
+    grad_a0 = p_head.grad.clone()
+
+    p_head_2 = p_probs.log().clone().requires_grad_(True)
+    loss_a1, metrics_a1 = score_centering_loss(
+        ScoreCenteringInputs(
+            train_log_probs=p_head_2[:, 1],
+            train_head_log_probs=p_head_2,
+            rollout_log_probs=q_head[:, 1],
+            rollout_head_log_probs=q_head,
+            head_mask=head_mask,
+            advantages=advantages,
+            mode="tis",
+            state_kl_mask_threshold=0.5,
+        )
+    )
+    loss_a1.sum().backward()
+
+    # Exact head+tail KL: state 0 is 0.0; state 1 is 0.8*log(8) + 0.1*log(1/8) + 0.1*log(1) = 0.7*log(8).
+    expected_kl = torch.tensor([0.0, 0.7 * math.log(8.0)], dtype=torch.float32)
+    torch.testing.assert_close(metrics_a0.state_kl, expected_kl, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(metrics_a0.state_kl, metrics_a1.state_kl)
+    torch.testing.assert_close(metrics_a0.state_kl_masked, torch.tensor([0.0, 1.0]))
+    torch.testing.assert_close(metrics_a1.state_kl_masked, torch.tensor([0.0, 1.0]))
+
+    # State 1 is masked out -> zero loss and zero gradient.
+    assert loss_a0[1].item() == 0.0 and loss_a1[1].item() == 0.0
+    torch.testing.assert_close(grad_a0[1], torch.zeros(2))
+    torch.testing.assert_close(p_head_2.grad[1], torch.zeros(2))
+    # State 0 is kept -> matches unmasked score_centering_loss exactly.
+    p_head_unmasked = p_probs.log().clone().requires_grad_(True)
+    loss_unmasked, _ = score_centering_loss(
+        ScoreCenteringInputs(
+            train_log_probs=p_head_unmasked[:, 0],
+            train_head_log_probs=p_head_unmasked,
+            rollout_log_probs=q_head[:, 0],
+            rollout_head_log_probs=q_head,
+            head_mask=head_mask,
+            advantages=advantages,
+            mode="tis",
+            state_kl_mask_threshold=None,
+        )
+    )
+    torch.testing.assert_close(loss_a0[0], loss_unmasked[0])
+
+
+@pytest.mark.parametrize("bad_threshold", [-0.1, float("nan"), float("inf")])
+def test_state_kl_mask_rejects_invalid_threshold(bad_threshold: float) -> None:
+    with pytest.raises(ValueError, match="state KL mask threshold"):
+        score_centering_loss(
+            ScoreCenteringInputs(
+                train_log_probs=torch.tensor([-1.0]),
+                train_head_log_probs=torch.tensor([[-1.0]]),
+                rollout_log_probs=torch.tensor([-1.0]),
+                rollout_head_log_probs=torch.tensor([[-1.0]]),
+                head_mask=torch.tensor([[True]]),
+                advantages=torch.ones(1),
+                state_kl_mask_threshold=bad_threshold,
+            )
+        )

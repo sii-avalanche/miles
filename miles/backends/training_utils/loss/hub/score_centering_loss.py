@@ -214,6 +214,7 @@ def score_centering_loss_function(
             tis_clip=args.score_centering_tis_clip,
             mis_low=args.score_centering_mis_low,
             mis_high=args.score_centering_mis_high,
+            state_kl_mask_threshold=getattr(args, "score_centering_state_kl_mask_threshold", None),
         ),
     )
     pg_loss = sum_of_sample_mean(token_loss)

@@ -8,6 +8,7 @@ from miles.ray.placement_group import (
     maybe_start_api_server,
     update_weights,
 )
+from miles.ray.rollout.driver import run_external_rollout_only
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.utils.arguments import parse_args, validate_async_off_policy_correction
 from miles.utils.async_utils import Disposer, eager_create_task, with_disposer
@@ -21,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 # The framework supports other asynchronous approaches such as fully async (see miles/rollout/fully_async_rollout.py).
 async def train(args, *, disposer: Disposer):
+    if args.debug_rollout_only and args.rollout_external:
+        return await run_external_rollout_only(args, disposer=disposer)
     assert not args.colocate, "Colocation is not supported for async training."
     validate_async_off_policy_correction(args)
     _worker_manager = init_orchestration_script(args, disposer=disposer)

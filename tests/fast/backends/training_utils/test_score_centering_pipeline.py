@@ -146,3 +146,124 @@ def test_shared_advantages_loss_scaling_and_regularization(
     torch.testing.assert_close(logits.grad, reference_logits.grad, atol=1e-6, rtol=1e-5)
     assert normalizer == 1 and "entropy_loss" in metrics["keys"] and "kl_loss" in metrics["keys"]
     assert "train_rollout_kl" in metrics["keys"]
+
+
+@pytest.mark.parametrize("mode", ["none", "tis", "mis"])
+def test_turn_advantage_offsets_with_score_centering_pipeline(single_rank: None, mode: str) -> None:
+    # Build a multi-turn Sample directly (matching avacore_rollout.filled):
+    # prompt=[0, 1], turn1=[2, 3], observation=[6] (loss_mask=0), turn2=[4, 5].
+    merged = Sample(
+        tokens=[0, 1, 2, 3, 6, 4, 5],
+        response_length=5,
+        response="[2, 3][6][4, 5]",
+        rollout_log_probs=[np.log(0.5), np.log(0.25), 0.0, np.log(0.55), np.log(0.2)],
+        loss_mask=[1, 1, 0, 1, 1],
+        turn_advantage_offsets=[0.25, 0.25, 0.0, -0.4, -0.4],
+        rollout_topk_token_ids=np.array(
+            [[2, 3, -1], [2, 3, -1], [-1, -1, -1], [4, 5, -1], [4, 5, -1]], dtype=np.int32
+        ),
+        rollout_topk_log_probs=np.array(
+            [
+                [np.log(0.5), np.log(0.25), -np.inf],
+                [np.log(0.5), np.log(0.25), -np.inf],
+                [-np.inf, -np.inf, -np.inf],
+                [np.log(0.55), np.log(0.2), -np.inf],
+                [np.log(0.55), np.log(0.2), -np.inf],
+            ],
+            dtype=np.float32,
+        ),
+        status=Sample.Status.COMPLETED,
+        index=0,
+        group_index=0,
+        reward=1.0,
+    )
+    merged.validate()
+
+    args = _args(
+        advantage_estimator="grpo",
+        loss_type="score_centering",
+        score_centering_is=mode,
+        use_rollout_logprobs=True,
+        skip_actor_forward_only=False,
+        normalize_advantages=False,
+        kl_coef=0.0,
+    )
+    batch = convert_samples_to_train_data(args, [merged], {}, None, None)
+    assert batch["turn_advantage_offsets"] == [merged.turn_advantage_offsets]
+    batch.update(
+        total_lengths=[len(merged.tokens)],
+        unconcat_tokens=[torch.tensor(merged.tokens)],
+        loss_masks=[torch.tensor(merged.loss_mask)],
+        rollout_log_probs=[torch.tensor(merged.rollout_log_probs, dtype=torch.float32)],
+    )
+    compute_advantages_and_returns(args, batch)
+    expected_adv = torch.tensor([1.0 + 0.25, 1.0 + 0.25, 1.0 + 0.0, 1.0 - 0.4, 1.0 - 0.4], dtype=torch.float32)
+    torch.testing.assert_close(batch["advantages"][0], expected_adv)
+
+    logits = torch.randn(1, len(merged.tokens), 10, generator=torch.Generator().manual_seed(17), requires_grad=True)
+    reduce = get_sum_of_sample_mean(batch["total_lengths"], batch["response_lengths"], batch["loss_masks"])
+    loss, metrics = get_loss_function(args)(args, batch, logits, reduce)
+    actual_grad = torch.autograd.grad(loss, logits)[0]
+
+    reference_logits = logits.detach().clone().requires_grad_()
+    logp = (reference_logits[0, 1:-1, :8] / 0.7).log_softmax(-1)
+    ids = torch.tensor(merged.rollout_topk_token_ids, dtype=torch.long)
+    mask = torch.tensor(merged.loss_mask, dtype=torch.bool)
+    reference_loss, _ = score_centering_loss(
+        ScoreCenteringInputs(
+            train_log_probs=logp.gather(-1, torch.tensor(merged.tokens[2:])[:, None]).squeeze(-1),
+            train_head_log_probs=logp.gather(-1, ids.clamp_min(0)),
+            rollout_log_probs=torch.tensor(merged.rollout_log_probs, dtype=torch.float32),
+            rollout_head_log_probs=torch.tensor(merged.rollout_topk_log_probs, dtype=torch.float32),
+            head_mask=(ids >= 0) & mask[:, None],
+            advantages=torch.where(mask, expected_adv, 0.0),
+            mode=mode,
+        ),
+    )
+    expected_grad = torch.autograd.grad(reduce(reference_loss), reference_logits)[0]
+    torch.testing.assert_close(actual_grad, expected_grad, atol=2e-6, rtol=2e-6)
+    assert torch.isfinite(loss) and all(torch.isfinite(value) for value in metrics.values())
+    assert (actual_grad[0, 3] == 0).all()
+
+
+@pytest.mark.parametrize(
+    ("advantage_estimator", "loss_type", "allowed"),
+    [
+        ("grpo", "policy_loss", True),
+        ("grpo", "score_centering", True),
+        ("grpo", "custom_loss", True),
+        ("ppo", "score_centering", False),
+    ],
+)
+def test_avacore_rollout_turn_reward_loss_type_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    advantage_estimator: str,
+    loss_type: str,
+    allowed: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from miles.rollout import avacore_rollout
+
+    class _DummyConverter:
+        def structure(self, value, _cls):
+            return value
+
+    monkeypatch.setattr(avacore_rollout, "launch_converter", lambda: _DummyConverter())
+    args = SimpleNamespace(
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=30000,
+        hf_checkpoint="/tmp/dummy",
+        advantage_estimator=advantage_estimator,
+        loss_type=loss_type,
+    )
+    config = {
+        "generate": {"kind": "dummy"},
+        "reward": {"kind": "audited", "turn_reward": {"weight": 0.1}},
+    }
+    if allowed:
+        rollout = avacore_rollout.AvaCoreRollout(args, config)
+        assert rollout.turn_reward is True
+    else:
+        with pytest.raises(ValueError, match="Turn rewards require GRPO"):
+            avacore_rollout.AvaCoreRollout(args, config)
