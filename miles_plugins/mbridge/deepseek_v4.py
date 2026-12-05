@@ -6,6 +6,7 @@ from mbridge.models import DeepseekV3Bridge
 
 
 @register_model("deepseek_v4")
+@register_model("dmodel_deepseek_v4_flash")
 class DeepseekV4Bridge(DeepseekV3Bridge):
     _ATTENTION_MAPPING = DeepseekV3Bridge._ATTENTION_MAPPING.copy()
 
@@ -114,7 +115,12 @@ class DeepseekV4Bridge(DeepseekV3Bridge):
         return super()._weight_to_mcore_format(mcore_weights_name, hf_weights)
 
     def _build_config(self):
-        self.hf_config.rope_theta = self.hf_config.rope_scaling["rope_theta"]
+        rope_scaling = getattr(self.hf_config, "rope_scaling", None)
+        if isinstance(rope_scaling, dict):
+            if "rope_theta" in rope_scaling:
+                self.hf_config.rope_theta = rope_scaling["rope_theta"]
+            elif isinstance(rope_scaling.get("main"), dict) and "rope_theta" in rope_scaling["main"]:
+                self.hf_config.rope_theta = rope_scaling["main"]["rope_theta"]
         config = super()._build_config()
 
         config.attention_backend = AttnBackend.auto
@@ -127,9 +133,13 @@ class DeepseekV4Bridge(DeepseekV3Bridge):
 
         config.num_residual_streams = getattr(self.hf_config, "hc_mult", 4)
         config.mhc_sinkhorn_iterations = getattr(self.hf_config, "hc_sinkhorn_iters", 20)
+        config.hyper_connection_residual_mode = getattr(self.hf_config, "hc_residual_mode", "sinkhorn")
 
         config.csa_compress_ratios = getattr(self.hf_config, "compress_ratios", None)
-        config.csa_compress_rotary_base = getattr(self.hf_config, "compress_rope_theta", 160000)
+        compress_theta = getattr(self.hf_config, "compress_rope_theta", None)
+        if compress_theta is None and isinstance(rope_scaling, dict) and isinstance(rope_scaling.get("compress"), dict):
+            compress_theta = rope_scaling["compress"].get("rope_theta")
+        config.csa_compress_rotary_base = compress_theta if compress_theta is not None else 160000
 
         swiglu_limit = getattr(self.hf_config, "swiglu_limit", 0.0)
         if swiglu_limit > 0:
@@ -138,7 +148,11 @@ class DeepseekV4Bridge(DeepseekV3Bridge):
 
         config.o_groups = getattr(self.hf_config, "o_groups", 8)
         config.o_lora_rank = getattr(self.hf_config, "o_lora_rank", 1024)
-        config.moe_n_hash_layers = getattr(self.hf_config, "n_hash_layers", 3)
-        config.csa_window_size = getattr(self.hf_config, "window_size", 128)
+        config.moe_n_hash_layers = getattr(
+            self.hf_config, "n_hash_layers", getattr(self.hf_config, "num_hash_layers", 3)
+        )
+        config.csa_window_size = getattr(
+            self.hf_config, "window_size", getattr(self.hf_config, "sliding_window", 128)
+        )
 
         return config

@@ -1,3 +1,4 @@
+import os
 from argparse import Namespace
 from pathlib import Path
 
@@ -22,6 +23,8 @@ def maybe_dump_policy_loss_debug(
     ppo_kl: torch.Tensor,
     pg_loss: torch.Tensor,
 ) -> None:
+    if os.environ.get("MILES_SKIP_DEBUG_DUMPS", "").lower() in ("1", "true", "yes"):
+        return
     dump_dir = getattr(args, "dump_details", None)
     if dump_dir is None:
         return

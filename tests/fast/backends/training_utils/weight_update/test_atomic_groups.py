@@ -29,8 +29,9 @@ class TestHfAtomicUpdateGroups:
             assert matches == [suffix], f"{name} matched {matches}"
 
     def test_model_groups_take_precedence_over_q_lora(self):
-        groups = get_hf_atomic_update_groups("deepseekv4", q_lora_rank=1024)
-        assert [g.key for g in groups] == ["wqkv_a", "compressor_wkv_gate", "indexer_compressor_wkv_gate"]
+        for model_name in ("deepseekv4", "dmodel_deepseek_v4_flash", "n266"):
+            groups = get_hf_atomic_update_groups(model_name, q_lora_rank=1024)
+            assert [g.key for g in groups] == ["wqkv_a", "compressor_wkv_gate", "indexer_compressor_wkv_gate"]
 
     def test_q_lora_fallback(self):
         groups = get_hf_atomic_update_groups("deepseekv3", q_lora_rank=1024)

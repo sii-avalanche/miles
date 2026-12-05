@@ -6,21 +6,35 @@ import torch
 _PENDING_ALPHAS: dict[str, dict[str, torch.Tensor]] = {}
 
 
-def _packed_alphas(name: str, param):
-    """Pack a hyper-connection site's three alphas the way the checkpoint stores them.
+def _is_identity_hc(args) -> bool:
+    if getattr(args, "hc_residual_mode", None) == "identity":
+        return True
+    if getattr(args, "hyper_connection_residual_mode", None) == "identity":
+        return True
+    hf_config = getattr(args, "hf_config", None)
+    if getattr(hf_config, "hc_residual_mode", None) == "identity":
+        return True
+    model_name = (getattr(args, "model_name", None) or "").lower()
+    return "n266" in model_name
 
-    Megatron keeps alpha_pre / alpha_post / alpha_res as separate scalars, one per bias
-    segment; the checkpoint carries them as one [pre, post, res] tensor. The three may
-    arrive in any order across weight-sync buckets, so stash pieces and emit the packed
-    tensor once the site is complete.
+
+def _packed_alphas(name: str, param, *, identity_hc: bool = False):
+    """Pack a hyper-connection site's alphas the way the checkpoint stores them.
+
+    Megatron keeps alpha_pre / alpha_post (/ alpha_res for mHC) as separate scalars,
+    one per bias segment; the checkpoint carries them as one [pre, post, res] tensor
+    for mHC or [pre, post] tensor for identity-residual HC (iHC / N266). The pieces
+    may arrive in any order across weight-sync buckets, so stash them and emit the
+    packed tensor once the site is complete.
     """
+    expected_segs = ("pre", "post") if identity_hc else ("pre", "post", "res")
     prefix, seg = name.rsplit(".alpha_", 1)
     slots = _PENDING_ALPHAS.setdefault(prefix, {})
     slots[seg] = param.reshape(1)
-    if len(slots) < 3:
+    if len(slots) < len(expected_segs):
         return None
     del _PENDING_ALPHAS[prefix]
-    return torch.cat([slots[seg] for seg in ("pre", "post", "res")])
+    return torch.cat([slots[s] for s in expected_segs])
 
 
 def convert_deepseekv4_to_hf(args, name, param):
@@ -43,19 +57,25 @@ def convert_deepseekv4_to_hf(args, name, param):
     if match:
         layer_idx, rest = match.groups()
 
+        identity_hc = _is_identity_hc(args)
+
         if rest == "self_attention_hyper_connection.mapping_proj.weight":
             return [(f"model.layers.{layer_idx}.hc_attn_fn", param)]
         elif rest == "self_attention_hyper_connection.bias":
             return [(f"model.layers.{layer_idx}.hc_attn_base", param)]
+        elif rest == "self_attention_hyper_connection.scale":
+            return [(f"model.layers.{layer_idx}.hc_attn_scale", param)]
         elif rest.startswith("self_attention_hyper_connection.alpha_"):
-            packed = _packed_alphas(name, param)
+            packed = _packed_alphas(name, param, identity_hc=identity_hc)
             return [] if packed is None else [(f"model.layers.{layer_idx}.hc_attn_scale", packed)]
         elif rest == "mlp_hyper_connection.mapping_proj.weight":
             return [(f"model.layers.{layer_idx}.hc_ffn_fn", param)]
         elif rest == "mlp_hyper_connection.bias":
             return [(f"model.layers.{layer_idx}.hc_ffn_base", param)]
+        elif rest == "mlp_hyper_connection.scale":
+            return [(f"model.layers.{layer_idx}.hc_ffn_scale", param)]
         elif rest.startswith("mlp_hyper_connection.alpha_"):
-            packed = _packed_alphas(name, param)
+            packed = _packed_alphas(name, param, identity_hc=identity_hc)
             return [] if packed is None else [(f"model.layers.{layer_idx}.hc_ffn_scale", packed)]
 
         expert_pattern = r"mlp.experts\.(.+)\.weight(\d+)"
@@ -136,7 +156,7 @@ def convert_deepseekv4_to_hf(args, name, param):
 
         elif rest == "input_layernorm.weight":
             return [(f"model.layers.{layer_idx}.input_layernorm.weight", param)]
-        elif rest == "pre_mlp_layernorm.weight":
+        elif rest in ("pre_mlp_layernorm.weight", "mlp.linear_fc1.layer_norm_weight"):
             return [(f"model.layers.{layer_idx}.post_attention_layernorm.weight", param)]
 
         elif rest == "mlp.router.weight":

@@ -51,6 +51,18 @@ class TestComputeSpecsFromArgv:
 
 
 class TestComputeSpecs:
+    def test_external_rollout_only_needs_no_local_gpu_or_trainer(self):
+        args = make_args(
+            debug_rollout_only=True,
+            rollout_external=True,
+            rollout_external_engine_addrs=["http://external:30000"],
+            rollout_num_gpus=2,
+            rollout_num_gpus_per_engine=2,
+        )
+        specs = compute_specs(args)
+        assert not any(spec.name.startswith(("trainer-", "inference-engine-")) for spec in specs)
+        assert all(spec.scheduling.num_gpus_per_worker == 0 for spec in specs)
+
     def test_launches_the_controller_then_routers_then_the_session_server_then_every_engine(self, tmp_path):
         """The manager's whole inventory comes from here, so every component must be listed exactly once."""
         config_path = tmp_path / "sglang.yaml"

@@ -154,26 +154,130 @@ async def generate_and_rm_group(
 
     log_prefix = f"[group indices={[getattr(s, 'index', '?') for s in group]}]"
     logger.debug(f"{log_prefix} Starting group with {len(group)} samples")
-    tasks = []
+    save_incremental = (not evaluation) and (getattr(args, "save_debug_rollout_data", None) is not None)
+    completed_samples: list[Sample] = []
+    has_nonzero_var = False
+    prompt_key = getattr(group[0], "group_index", None) if group else None
+    if prompt_key is None:
+        prompt_key = getattr(group[0], "index", 0) if group else 0
+    target_group_size = len(group)
+
+    def _extract_scalar_reward(s: Sample) -> float | None:
+        try:
+            val = s.get_reward_value(args)
+            if isinstance(val, (int, float)):
+                return float(val)
+        except Exception:
+            pass
+        r = getattr(s, "reward", None)
+        if isinstance(r, (int, float)):
+            return float(r)
+        if isinstance(r, dict):
+            for k in ("score", "value", "reward"):
+                if isinstance(r.get(k), (int, float)):
+                    return float(r[k])
+        return None
+
+    # Resume any previously saved non-zero-variance samples for this prompt_key
+    resumed_slots: dict[int, Sample | list[Sample]] = {}
+    if save_incremental and group:
+        try:
+            from miles.ray.rollout.debug_data import load_debug_rollout_prompt_progress
+
+            saved = await asyncio.to_thread(
+                load_debug_rollout_prompt_progress,
+                args,
+                prompt_key=prompt_key,
+                expected_prompt=getattr(group[0], "prompt", None),
+            )
+            if saved:
+                by_index: dict[int, list[Sample]] = {}
+                for s in saved:
+                    s_idx = getattr(s, "index", None)
+                    if s_idx is not None:
+                        by_index.setdefault(s_idx, []).append(s)
+                for slot_idx, sample in enumerate(group):
+                    s_idx = getattr(sample, "index", None)
+                    if s_idx is not None and s_idx in by_index:
+                        matched = by_index.pop(s_idx)
+                        resumed_slots[slot_idx] = matched[0] if len(matched) == 1 else matched
+                        completed_samples.extend(matched)
+                if resumed_slots:
+                    vals = [v for s in completed_samples if (v := _extract_scalar_reward(s)) is not None]
+                    if len(vals) >= 2 and (max(vals) - min(vals)) > 1e-9:
+                        has_nonzero_var = True
+                    logger.info(
+                        f"{log_prefix} Resumed {len(resumed_slots)}/{target_group_size} slots "
+                        f"({len(completed_samples)} samples, nonzero_var={has_nonzero_var}) for prompt_key={prompt_key}"
+                    )
+        except Exception as exc:
+            logger.warning(f"{log_prefix} Failed loading partial prompt progress for prompt_key={prompt_key}: {exc}")
+
+    def _on_task_done(done_task: asyncio.Task) -> None:
+        nonlocal has_nonzero_var
+        if sample_done_callback is not None:
+            sample_done_callback()
+        if not save_incremental or done_task.cancelled() or done_task.exception() is not None:
+            return
+        try:
+            res = done_task.result()
+            finished = res if isinstance(res, list) else [res]
+            added = False
+            for s in finished:
+                if getattr(s, "status", None) == Sample.Status.ABORTED:
+                    continue
+                completed_samples.append(s)
+                added = True
+            if not added:
+                return
+            if not has_nonzero_var:
+                vals = [v for s in completed_samples if (v := _extract_scalar_reward(s)) is not None]
+                if len(vals) >= 2 and (max(vals) - min(vals)) > 1e-9:
+                    has_nonzero_var = True
+            if has_nonzero_var:
+                from miles.ray.rollout.debug_data import save_debug_rollout_prompt_progress
+
+                save_debug_rollout_prompt_progress(
+                    args,
+                    list(completed_samples),
+                    prompt_key=prompt_key,
+                    target_size=target_group_size,
+                )
+        except Exception as exc:
+            logger.warning(f"{log_prefix} Failed incremental per-sample prompt save: {exc}")
+
+    results: list[Any] = [None] * len(group)
+    pending_slots: list[tuple[int, asyncio.Task]] = []
     for idx, sample in enumerate(group):
+        if idx in resumed_slots:
+            results[idx] = resumed_slots[idx]
+            if sample_done_callback is not None:
+                sample_done_callback()
+            continue
         current_sampling_params = sampling_params.copy()
         if getattr(args, "sglang_enable_deterministic_inference", False):
             current_sampling_params["sampling_seed"] = args.rollout_seed + idx
         task = asyncio.create_task(generate_and_rm(state, sample, current_sampling_params, evaluation=evaluation))
-        if sample_done_callback is not None:
+        if sample_done_callback is not None or save_incremental:
             # fires on success, exception, and cancellation, so in-flight accounting is conserved
-            task.add_done_callback(lambda _task: sample_done_callback())
-        tasks.append(task)
+            task.add_done_callback(_on_task_done)
+        pending_slots.append((idx, task))
 
-    try:
-        group = await asyncio.gather(*tasks)
-    except BaseException:
-        # cancel siblings and let them settle: the group returns only after every
-        # sample task is done, so no orphan generation or in-flight credit outlives it
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+    if pending_slots:
+        tasks = [task for _, task in pending_slots]
+        try:
+            gathered = await asyncio.gather(*tasks)
+        except BaseException:
+            # cancel siblings and let them settle: the group returns only after every
+            # sample task is done, so no orphan generation or in-flight credit outlives it
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        for (slot_idx, _), res in zip(pending_slots, gathered, strict=True):
+            results[slot_idx] = res
+
+    group = results
     logger.debug(f"{log_prefix} [group] All {len(group)} samples completed")
     if state.aborted:
         return group
@@ -193,7 +297,7 @@ def compute_sampling_params(
     top_k,
     max_new_tokens,
 ):
-    return dict(
+    params = dict(
         temperature=temperature,
         top_p=top_p,
         top_k=top_k,
@@ -203,10 +307,14 @@ def compute_sampling_params(
         skip_special_tokens=args.rollout_skip_special_tokens,
         no_stop_trim=True,
         spaces_between_special_tokens=False,
-        repeat_min_count=args.rollout_repeat_min_count,
-        repeat_min_length=args.rollout_repeat_min_length,
-        repeat_max_length=args.rollout_repeat_max_length,
     )
+    if getattr(args, "rollout_repeat_min_count", 0):
+        params["repeat_min_count"] = args.rollout_repeat_min_count
+        if getattr(args, "rollout_repeat_min_length", None) is not None:
+            params["repeat_min_length"] = args.rollout_repeat_min_length
+        if getattr(args, "rollout_repeat_max_length", None) is not None:
+            params["repeat_max_length"] = args.rollout_repeat_max_length
+    return params
 
 
 class InferenceRolloutFn(BaseRolloutFn):

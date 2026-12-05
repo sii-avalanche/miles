@@ -253,8 +253,8 @@ def enable_forward_pre_hook(model_chunks: Sequence[DDP]) -> None:
         model_chunks (Sequence[DDP]): Sequence of DDP modules to enable hooks on.
     """
     for model_chunk in model_chunks:
-        assert isinstance(model_chunk, DDP)
-        model_chunk.enable_forward_pre_hook()
+        if isinstance(model_chunk, DDP):
+            model_chunk.enable_forward_pre_hook()
 
 
 def disable_forward_pre_hook(model_chunks: Sequence[DDP], param_sync: bool = True) -> None:
@@ -265,12 +265,14 @@ def disable_forward_pre_hook(model_chunks: Sequence[DDP], param_sync: bool = Tru
         param_sync (bool): Whether to synchronize parameters when disabling.
     """
     for model_chunk in model_chunks:
-        assert isinstance(model_chunk, DDP)
-        model_chunk.disable_forward_pre_hook(param_sync=param_sync)
+        if isinstance(model_chunk, DDP):
+            model_chunk.disable_forward_pre_hook(param_sync=param_sync)
 
 
 def should_disable_forward_pre_hook(args: Namespace) -> bool:
     """Block forward pre-hook for certain configurations."""
+    if getattr(args, "use_megatron_fsdp", False):
+        return False
     return args.use_distributed_optimizer and args.overlap_param_gather
 
 
@@ -720,7 +722,7 @@ def setup_train_iteration_config(args, model, optimizer, disable_optimizer):
     config = get_model_config(model[0])
     config.grad_scale_func = None if disable_optimizer else optimizer.scale_loss
     config.timers = None
-    if isinstance(model[0], DDP) and args.overlap_grad_reduce:
+    if (isinstance(model[0], DDP) or getattr(args, "use_megatron_fsdp", False)) and args.overlap_grad_reduce:
         no_sync_funcs = [model_chunk.no_sync for model_chunk in model]
         config.no_sync_func = no_sync_funcs[0] if len(model) == 1 else no_sync_funcs
         if args.align_grad_reduce:

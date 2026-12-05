@@ -157,6 +157,7 @@ class DefaultDataBuffer(DataBuffer):
         self._queued_versions: list[tuple[int | None, int]] = []
         self._version_counts = Counter()
         self._mixed_groups = 0
+        self._batch_progress = {}
 
         self._metric_gatherer = MetricGatherer()
         self._metric_aborted_groups = 0
@@ -170,6 +171,9 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_versioned_samples = 0
 
     def report_pool(self, event: str, *, trainer_model_id: str | None = None, **details) -> None:
+        for key in ("batch_groups", "batch_target_groups"):
+            if key in details:
+                self._batch_progress[key] = details.pop(key)
         if event == "weight_published":
             self._published_version = details.pop("current_version")
         if self._dashboard_enabled:
@@ -181,6 +185,7 @@ class DefaultDataBuffer(DataBuffer):
                 mixed_groups=self._mixed_groups,
                 trainer_model_id=self._trainer_model_id,
                 event=event,
+                **self._batch_progress,
                 **details,
             )
 

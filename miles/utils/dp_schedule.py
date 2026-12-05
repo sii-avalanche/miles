@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import logging
 from typing import Any
 
@@ -105,15 +106,24 @@ def build_dp_schedule(
                     step_micro_batches = get_seqlen_balanced_partitions(workloads, micro_batch_count, equal_size=False)
             else:
                 step_micro_batches = first_fit_decreasing_pack(step_lengths, max_per_bin)
-            # Grow the micro-batch count to a multiple of align_to by splitting multi-sample micro-batches.
+            assert len(step_lengths) >= align_to, (
+                f"dynamic path: step {step_i} has {len(step_lengths)} samples, below the alignment threshold ({align_to})."
+            )
             target = max((len(step_micro_batches) + align_to - 1) // align_to * align_to, align_to)
-            if target != len(step_micro_batches):
-                expand_bins_by_splitting(step_micro_batches, target, step_lengths)
-                assert len(step_micro_batches) == target, (
-                    f"dynamic path: could only produce {len(step_micro_batches)} micro-batches after maximal "
-                    f"splitting; need {target}. step {step_i} has {len(sample_indices)} samples, below the "
-                    f"alignment threshold ({align_to})."
+            if target > len(step_lengths):
+                target = (len(step_lengths) // align_to) * align_to
+                logger.warning(
+                    f"dynamic path: step {step_i} merging {len(step_micro_batches)} micro-batches down to {target} "
+                    f"({len(step_lengths)} samples, align_to={align_to})."
                 )
+                while len(step_micro_batches) > target:
+                    (_, i), (_, j) = heapq.nsmallest(
+                        2, ((sum(step_lengths[k] for k in b), idx) for idx, b in enumerate(step_micro_batches))
+                    )
+                    step_micro_batches[min(i, j)] = step_micro_batches[min(i, j)] + step_micro_batches.pop(max(i, j))
+            elif target > len(step_micro_batches):
+                expand_bins_by_splitting(step_micro_batches, target, step_lengths)
+            assert len(step_micro_batches) == target
         else:
             # Fixed-size chunks of micro_batch_size samples.
             assert args.micro_batch_size is not None
