@@ -42,6 +42,7 @@ from miles.utils.object_store_config import (
 from miles.utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_args
 from miles.utils.run_uuid import RUN_UUID_LENGTH, generate_run_uuid, validate_run_uuid
 from miles.backends.training_utils.loss.hub.turn_credit import validate_turn_credit_args
+from miles.ray.rollout.gar import validate_gar_args
 from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
 from miles.utils.workers.argv_utils import with_relax_parser_required_args, with_suppressed_parser_help
@@ -1862,6 +1863,30 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=None,
                 help="Rollout step at which linear turn-reward annealing reaches 0.0.",
+            )
+            parser.add_argument(
+                "--use-gar-redistribution",
+                action="store_true",
+                default=False,
+                help="Enable sum-preserving Groupwise Advantage Redistribution (GAR) over passing rollouts.",
+            )
+            parser.add_argument(
+                "--gar-factor-min",
+                type=float,
+                default=0.25,
+                help="Lower clamp for per-rollout GAR quality factors.",
+            )
+            parser.add_argument(
+                "--gar-factor-max",
+                type=float,
+                default=2.0,
+                help="Upper clamp for per-rollout GAR quality factors.",
+            )
+            parser.add_argument(
+                "--gar-max-scale-lambda",
+                type=float,
+                default=None,
+                help="Optional upper bound on GAR positive scaling factor lambda, recentering the group when capped.",
             )
             parser.add_argument(
                 "--use-rollout-entropy",
@@ -4155,6 +4180,7 @@ def miles_validate_args(args):
 
     validate_score_centering_args(args)
     validate_turn_credit_args(args)
+    validate_gar_args(args)
 
     _maybe_apply_dumper_overrides(args)
 

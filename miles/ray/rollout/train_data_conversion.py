@@ -3,6 +3,7 @@ from typing import Any
 
 import torch
 
+from miles.ray.rollout.gar import redistribute_group_advantages_gar
 from miles.rollout.generate_utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sample
 from miles.utils import object_store
 from miles.utils.dp_schedule import build_dp_schedule, has_full_schedule_config
@@ -294,6 +295,18 @@ def _reward_group_segments(args: Any, samples: list[Sample], prompt_group_sizes:
     return [list(range(len(samples)))]
 
 
+def _extract_gar_quality_factor(sample: Sample) -> float | None:
+    meta = sample.metadata if isinstance(sample.metadata, dict) else None
+    if not meta:
+        return None
+    factor = meta.get("gar_quality_factor")
+    if factor is None and isinstance(meta.get("audit"), dict):
+        factor = meta["audit"].get("gar_quality_factor")
+    if isinstance(factor, (int, float)) and not isinstance(factor, bool):
+        return float(factor)
+    return None
+
+
 def _normalize_rewards_by_rollout(
     args: Any,
     samples: list[Sample],
@@ -339,6 +352,19 @@ def _normalize_rewards_by_rollout(
             rollout_std = rollout_rewards.std()
             if rollout_std > 0:
                 normalized_rollout_rewards = normalized_rollout_rewards / (rollout_std + 1e-6)
+
+        if getattr(args, "use_gar_redistribution", False):
+            quality_factors = [
+                _extract_gar_quality_factor(samples[rollout_segments[0]])
+                for _, rollout_segments in rollout_segment_groups
+            ]
+            normalized_rollout_rewards = redistribute_group_advantages_gar(
+                normalized_rollout_rewards,
+                quality_factors,
+                factor_min=getattr(args, "gar_factor_min", 0.25),
+                factor_max=getattr(args, "gar_factor_max", 2.0),
+                max_scale_lambda=getattr(args, "gar_max_scale_lambda", None),
+            )
 
         for (_, rollout_segments), normalized_reward in zip(
             rollout_segment_groups, normalized_rollout_rewards.tolist(), strict=True
