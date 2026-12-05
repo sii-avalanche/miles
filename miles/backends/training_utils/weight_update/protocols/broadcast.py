@@ -35,13 +35,16 @@ class UpdateWeightFromDistributed(WeightTransferProtocol):
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
         self._model_update_groups = None
+        gather_pp = bool(getattr(args, "update_weight_gather_pp", False))
+        if gather_pp:
+            self.required_placement = WeightUpdatePlacement(gather_pp=True)
         parallel_state = get_parallel_state()
         self._engine_lock: AbstractContextManager = (
             create_world_ticket_lock(
                 prefix="miles/weight_update",
                 participates=parallel_state.intra_dp_cp.rank == 0 and parallel_state.tp.rank == 0,
             )
-            if parallel_state.pp.size > 1
+            if parallel_state.pp.size > 1 and not gather_pp
             else nullcontext()
         )
 

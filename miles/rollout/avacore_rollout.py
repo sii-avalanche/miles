@@ -17,6 +17,7 @@ from ava_core.core import Schema, Trace
 from ava_core.core.trace import iter_trace_nodes
 from ava_core.generate.core import GenerateFunction
 from ava_core.generate.core import Sample as Row
+from ava_core.generate.remote_generate import RemoteOperationError
 from ava_core.rewards import RewardFunction
 from ava_core.rewards.core import GroupRewardFunction, Reward
 from ava_core.runner import RECOVERABLE_ERRORS, Retry
@@ -38,7 +39,8 @@ from miles.utils.types import Sample, WeightVersionsPerCall
 __all__ = ["AvaCoreRollout", "generate"]
 
 logger = logging.getLogger(__name__)
-MAX_INFRA_ATTEMPTS = 3
+MAX_INFRA_ATTEMPTS = 20
+QUEUE_WAIT_REASONS = frozenset({"SandboxReadyTimeoutException"})
 
 
 class AvaCoreRollout:
@@ -101,7 +103,9 @@ class AvaCoreRollout:
         try:
             # All generation/scoring attempts share one attempt budget, deadline, and sampler slot.
             async with deadline:
-                for attempt in range(1, self.infra_attempts + 1):
+                attempt = 1
+                queue_waits = 0
+                while True:
                     reason = None
                     try:
                         if rolled is None:
@@ -117,23 +121,64 @@ class AvaCoreRollout:
                         if rolled is not None:
                             row, traces, resolved_params = rolled
                             reward = await self.reward_fn.evaluate(traces, row)
-                            if attempt > 1:
-                                logger.info("AvaCore sample %s recovered on attempt %d", sample.index, attempt)
+                            if attempt > 1 or queue_waits > 0:
+                                logger.info(
+                                    "AvaCore sample %s recovered on attempt %d (queue_waits=%d)",
+                                    sample.index,
+                                    attempt,
+                                    queue_waits,
+                                )
                             break
                     except RECOVERABLE_ERRORS as error:
-                        if not Retry.should_retry(error):
+                        err_msg = str(error)
+                        is_transient_exec = (
+                            ("RuntimeExecutionError" in err_msg or getattr(error, "error_type", "") == "RuntimeExecutionError")
+                            and any(
+                                sig in err_msg
+                                for sig in (
+                                    "Error from server (Timeout)",
+                                    "websocket: bad handshake",
+                                    "TLS handshake timeout",
+                                    "connection reset by peer",
+                                    "unexpected EOF",
+                                    "response error: EOF",
+                                )
+                            )
+                        )
+                        if not Retry.should_retry(error) and not is_transient_exec:
                             logger.warning("AvaCore sample %s failed: %r", sample.index, error)
                             sample.status = Sample.Status.ABORTED
                             return [sample]
-                        reason = getattr(error, "error_type", type(error).__name__)
-                    if attempt == self.infra_attempts:
+                        reason = (
+                            "TransientRuntimeExecError"
+                            if is_transient_exec and not Retry.should_retry(error)
+                            else getattr(error, "error_type", type(error).__name__)
+                        )
+                    except RemoteOperationError as error:
+                        logger.warning("AvaCore sample %s failed with non-recoverable remote error: %r", sample.index, error)
+                        sample.status = Sample.Status.ABORTED
+                        return [sample]
+                    if reason in QUEUE_WAIT_REASONS:
+                        queue_waits += 1
+                        sleep_s = min(15 * queue_waits, 60)
+                        logger.warning(
+                            "AvaCore sample %s still waiting for sandbox queue (%s, wait #%d); sleeping %ds without aborting",
+                            sample.index,
+                            reason,
+                            queue_waits,
+                            sleep_s,
+                        )
+                        await asyncio.sleep(sleep_s)
+                        continue
+                    if attempt >= self.infra_attempts:
                         logger.warning("AvaCore sample %s aborted after %d attempts: %s", sample.index, attempt, reason)
                         sample.status = Sample.Status.ABORTED
                         return [sample]
                     logger.warning(
                         "AvaCore sample %s retry %d/%d after %s", sample.index, attempt, self.infra_attempts - 1, reason
                     )
-                    await asyncio.sleep(min(2 ** (attempt - 1), 8))
+                    await asyncio.sleep(min(2 ** min(attempt, 5), 30))
+                    attempt += 1
         except TimeoutError:
             if not deadline.expired():
                 raise
@@ -158,7 +203,7 @@ class AvaCoreRollout:
                         sink.gen_start(sample)
                     try:
                         rolled = await self.rollout(sample, params, evaluation=False)
-                    except RECOVERABLE_ERRORS as error:
+                    except (*RECOVERABLE_ERRORS, RemoteOperationError) as error:
                         logger.warning("AvaCore rollout of sample %s aborted: %r", sample.index, error)
                         rolled = None
                     if rolled is not None and any(
