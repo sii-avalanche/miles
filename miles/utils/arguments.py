@@ -1883,6 +1883,12 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help="Upper clamp for per-rollout GAR quality factors.",
             )
             parser.add_argument(
+                "--gar-max-scale-lambda",
+                type=float,
+                default=None,
+                help="Optional upper bound on GAR positive scaling factor lambda, recentering the group when capped.",
+            )
+            parser.add_argument(
                 "--use-rollout-entropy",
                 action="store_true",
                 default=False,

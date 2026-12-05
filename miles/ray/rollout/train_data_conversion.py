@@ -363,6 +363,7 @@ def _normalize_rewards_by_rollout(
                 quality_factors,
                 factor_min=getattr(args, "gar_factor_min", 0.25),
                 factor_max=getattr(args, "gar_factor_max", 2.0),
+                max_scale_lambda=getattr(args, "gar_max_scale_lambda", None),
             )
 
         for (_, rollout_segments), normalized_reward in zip(

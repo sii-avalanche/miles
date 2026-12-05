@@ -10,8 +10,13 @@ def redistribute_group_advantages_gar(
     *,
     factor_min: float = 0.25,
     factor_max: float = 2.0,
+    max_scale_lambda: float | None = None,
 ) -> torch.Tensor:
-    """Sum-preserving Groupwise Advantage Redistribution (GAR) over positive-advantage rollouts."""
+    """Sum-preserving Groupwise Advantage Redistribution (GAR) over positive-advantage rollouts.
+
+    If max_scale_lambda caps the positive scaling factor lambda, the full group is recentered
+    to preserve zero-mean advantages.
+    """
     if advantages.ndim != 1 or len(quality_factors) != int(advantages.numel()):
         raise ValueError("GAR requires 1D per-rollout advantages matching quality_factors length")
 
@@ -39,9 +44,15 @@ def redistribute_group_advantages_gar(
         return advantages
 
     lam = pos_sum / weighted_sum
+    capped = max_scale_lambda is not None and lam > max_scale_lambda
+    if capped:
+        lam = float(max_scale_lambda)
+
     out = advantages.clone()
     for i in pos_indices:
         out[i] = lam * clamped[i] * advantages[i]
+    if capped:
+        out = out - out.mean()
     return out
 
 
@@ -67,3 +78,6 @@ def resolve_gar_reward_and_factor(
 def validate_gar_args(args) -> None:
     if args.gar_factor_min <= 0 or args.gar_factor_max < args.gar_factor_min:
         raise ValueError("--gar-factor-min must be positive and <= --gar-factor-max")
+    lam_cap = getattr(args, "gar_max_scale_lambda", None)
+    if lam_cap is not None and (not math.isfinite(lam_cap) or lam_cap < 1.0):
+        raise ValueError("--gar-max-scale-lambda must be >= 1.0 when set")
