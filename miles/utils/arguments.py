@@ -960,6 +960,56 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--sample-mixer-ratios",
+                type=str,
+                default=None,
+                help=(
+                    "Enable the N-domain asynchronous Sample Mixer (MiMo-V2.6 §6.3 style) with target "
+                    "effective post-filter domain proportions, given as a JSON object "
+                    '(e.g. {"swe_synth": 0.5, "terminal": 0.5}) or comma-separated pairs '
+                    "(e.g. 'swe_synth=1,terminal=1,cyber=0.5'). Supports any number of domains."
+                ),
+            )
+            parser.add_argument(
+                "--sample-mixer-domain-key",
+                type=str,
+                default="task_domain",
+                help=(
+                    "Metadata key (supports dotted paths) resolving each prompt sample's domain when "
+                    "--sample-mixer-ratios is enabled (default: task_domain)."
+                ),
+            )
+            parser.add_argument(
+                "--sample-mixer-ema-alpha",
+                type=float,
+                default=0.15,
+                help="EMA smoothing factor in (0, 1] for online domain accept-rate and latency estimates.",
+            )
+            parser.add_argument(
+                "--sample-mixer-min-accept-rate",
+                type=float,
+                default=0.15,
+                help="Lower floor in (0, 1] for estimated per-domain post-filter accept rate.",
+            )
+            parser.add_argument(
+                "--sample-mixer-concurrency-min-share",
+                type=float,
+                default=0.0,
+                help="Minimum adaptive in-flight concurrency share p_min per domain in [0, 1].",
+            )
+            parser.add_argument(
+                "--sample-mixer-concurrency-max-share",
+                type=float,
+                default=0.85,
+                help="Maximum adaptive in-flight concurrency share p_max per domain in [0, 1].",
+            )
+            parser.add_argument(
+                "--sample-mixer-latency-weight",
+                type=float,
+                default=0.5,
+                help="Weight (>= 0) on Little's-Law predictive pipeline lead-time term during dispatch.",
+            )
+            parser.add_argument(
                 "--async-unused-samples-handler",
                 type=str,
                 choices=["retry", "drop"],
@@ -3931,6 +3981,12 @@ def miles_validate_args(args):
         )
 
     _resolve_rollout_functions(args)
+
+    if args.sample_mixer_ratios is not None:
+        from miles.rollout.sample_mixer import validate_sample_mixer_args
+
+        assert args.fully_async, "--sample-mixer-ratios requires --fully-async"
+        validate_sample_mixer_args(args)
 
     # Both snapshot postures drive the same RolloutManager._eval_checkpoint path.
     # (The fleet-vs-CheckpointEvalFn conflict is asserted where the posture is derived.)
