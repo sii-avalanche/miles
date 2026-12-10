@@ -9,6 +9,7 @@ Every group-level decision lives here — what to keep, what to hand to
 
 import asyncio
 import logging
+import time
 import random
 from abc import ABC, abstractmethod
 from argparse import ArgumentParser, Namespace
@@ -27,6 +28,7 @@ from miles.rollout.filter_hub.common_filters import (
     group_weight_version_stats,
 )
 from miles.utils.function_registry import load_function
+from miles.rollout.sample_mixer import Outcome, SampleMixer
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -70,12 +72,15 @@ class DataBufferConstructorInput:
     args: Namespace
     unused_handler_fn: Callable[[list[Sample]], None]  # --async-unused-samples-handler, applied to unused groups
     trainer_model_id: str | None = None
+    sample_mixer: SampleMixer | None = None
 
 
 @dataclass
 class DataBufferInput:
     prompt_group: list[Sample]  # resubmittable, for recycling
     group: Group  # finished samples
+    domain: str | None = None
+    dispatch_time: float | None = None
 
 
 class DataBuffer(ABC):
@@ -148,6 +153,7 @@ class DefaultDataBuffer(DataBuffer):
         self._rng = random.Random(getattr(args, "seed", None))
 
         self._unused_handler_fn = input.unused_handler_fn
+        self._sample_mixer = input.sample_mixer
         self._dynamic_filter = load_function(args.dynamic_sampling_filter_path)
         self._cond = asyncio.Condition()
         self._current_version: int | None = None
@@ -184,8 +190,21 @@ class DefaultDataBuffer(DataBuffer):
                 **details,
             )
 
+    def _entry_domain(self, entry: DataBufferInput) -> str | None:
+        if entry.domain is not None:
+            return entry.domain
+        if self._sample_mixer is not None and entry.prompt_group:
+            return self._sample_mixer.domain_of(entry.prompt_group[0])
+        return None
+
     async def put(self, input: DataBufferInput) -> None:
-        if not self._preput_filter(input):
+        outcome = self._preput_filter_outcome(input)
+        if self._sample_mixer is not None:
+            domain = self._entry_domain(input)
+            assert domain is not None
+            latency_s = (time.monotonic() - input.dispatch_time) if input.dispatch_time is not None else None
+            self._sample_mixer.on_complete(domain, outcome=outcome, latency_s=latency_s)
+        if outcome != "accepted":
             return
 
         async with self._cond:
@@ -202,26 +221,29 @@ class DefaultDataBuffer(DataBuffer):
             self._cond.notify_all()
 
     def _preput_filter(self, input: DataBufferInput) -> bool:
+        return self._preput_filter_outcome(input) == "accepted"
+
+    def _preput_filter_outcome(self, input: DataBufferInput) -> Outcome:
         output = apply_aborted_filter(self._args, input.group)
         if not output.keep:
             self._metric_aborted_groups += 1
             self.report_pool("reject", reason="aborted")
             self._unused_handler_fn(input.prompt_group)
-            return False
+            return "aborted"
 
         output = apply_missing_reward_filter(self._args, input.group)
         if not output.keep:
             self._metric_gatherer.on_dynamic_filter_drop(reason=output.reason)
             self.report_pool("reject", reason=output.reason)
-            return False
+            return "filtered"
 
         self._metric_gatherer.on_group_before_dynamic_filter(self._args, input.group)
         output = call_dynamic_filter(self._dynamic_filter, self._args, input.group)
         if not output.keep:
             self._metric_gatherer.on_dynamic_filter_drop(reason=output.reason)
             self.report_pool("reject", reason=output.reason)
-            return False
-        return True
+            return "filtered"
+        return "accepted"
 
     async def get(self, current_version: int | None = None, **_) -> DataBufferInput:
         if current_version is not None:
@@ -230,7 +252,13 @@ class DefaultDataBuffer(DataBuffer):
             while True:
                 while not self._buffer:
                     await self._cond.wait()
-                idx = 0 if self._sampling_mode == "fifo" else self._rng.randrange(len(self._buffer))
+                if self._sample_mixer is not None:
+                    # SampleMixer overrides fifo/random dequeue order to pick the oldest entry from the most
+                    # underrepresented available domain, keeping both domain ratios balanced and staleness low.
+                    domains = [self._entry_domain(e) for e in self._buffer]
+                    idx = self._sample_mixer.select_buffered_index(domains)  # type: ignore[arg-type]
+                else:
+                    idx = 0 if self._sampling_mode == "fifo" else self._rng.randrange(len(self._buffer))
                 entry = self._buffer.pop(idx)
                 if self._dashboard_enabled:
                     version, mixed = self._queued_versions.pop(idx)
@@ -241,6 +269,7 @@ class DefaultDataBuffer(DataBuffer):
                     self.report_pool("get")
                 self._cond.notify_all()  # wake producers blocked on a full buffer
 
+                entry_domain = self._entry_domain(entry) if self._sample_mixer is not None else None
                 version_stats = group_weight_version_stats(entry.group)
                 staleness = version_stats.oldest_lag(current_version)
                 if staleness is not None:
@@ -248,9 +277,13 @@ class DefaultDataBuffer(DataBuffer):
                         logger.info(f"Filtered stale group ({staleness=} > max={self._args.max_weight_staleness})")
                         self._metric_stale_groups += 1
                         self.report_pool("reject", reason="stale")
+                        if self._sample_mixer is not None and entry_domain is not None:
+                            self._sample_mixer.on_stale(entry_domain)
                         self._unused_handler_fn(entry.prompt_group)
                         continue
                     self._metric_consumed_staleness.append(staleness)
+                if self._sample_mixer is not None and entry_domain is not None:
+                    self._sample_mixer.on_consume(entry_domain)
                 self._record_selected_version_stats(version_stats, current_version)
                 return entry
 
@@ -305,6 +338,8 @@ class DefaultDataBuffer(DataBuffer):
         if buffered:
             metrics[f"{prefix}buffer_avg_staleness"] = sum(buffered) / len(buffered)
             metrics[f"{prefix}buffer_max_staleness"] = max(buffered)
+        if self._sample_mixer is not None:
+            metrics.update(self._sample_mixer.get_metrics())
 
         self._metric_gatherer = MetricGatherer()
         self._metric_consumed_staleness = []
@@ -329,6 +364,7 @@ class DefaultMultiDataBuffer(DataBuffer):
     """
 
     def __init__(self, input: DataBufferConstructorInput):
+        assert input.sample_mixer is None, "--sample-mixer-ratios is not supported with multi-policy training"
         paths = _parse_data_buffer_paths(input.args.custom_async_data_buffer_path_per_model)
         model_ids = resolve_megatron_config(input.args).model_ids
         assert not (unknown := sorted(set(paths) - set(model_ids))), (

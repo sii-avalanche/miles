@@ -18,7 +18,10 @@ rollout engines, pausing producer submissions for the duration of the
 
 import asyncio
 import logging
+import os
 from dataclasses import replace
+
+import torch
 
 from miles.backends.megatron_utils.megatron_config import resolve_megatron_config
 from miles.rollout.base_types import (
@@ -44,6 +47,7 @@ from miles.rollout.fully_async_data_buffer import (
 from miles.rollout.generate_utils.sample_utils import reward_log_summary, sample_text_preview
 from miles.rollout.inference_rollout.inference_rollout_common import GenerateState, generate_and_rm_group
 from miles.rollout.inference_rollout.inference_rollout_eval import run_eval_datasets
+from miles.rollout.sample_mixer import SampleMixer
 from miles.rollout.submission_scheduler import make_submission_scheduler
 from miles.utils.function_registry import load_function
 from miles.utils.types import Sample
@@ -83,6 +87,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         self._producer_resumed.set()
         self._output: DataBuffer | None = None
         self._published_versions: dict[str | None, int] = {}
+        self._sample_mixer: SampleMixer | None = SampleMixer.from_args(input.args)
 
     def set_weight_version(self, version: int, trainer_model_id: str | None = None) -> None:
         self._published_versions[trainer_model_id] = version
@@ -98,13 +103,34 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             )
             buffer_cls = load_function(self.args.custom_async_data_buffer_path) or default_buffer_cls
             self._output = buffer_cls(
-                DataBufferConstructorInput(args=self.args, unused_handler_fn=self._handle_unused)
+                DataBufferConstructorInput(
+                    args=self.args,
+                    unused_handler_fn=self._handle_unused,
+                    sample_mixer=self._sample_mixer,
+                )
             )
             for model_id, version in self._published_versions.items():
                 self._output.report_pool("weight_published", current_version=version, trainer_model_id=model_id)
             self._worker = asyncio.create_task(self._worker_loop())
             logger.info("Started fully-async rollout worker")
         return await self._drain(input)
+
+    def save(self, rollout_id: int) -> None:
+        if self._sample_mixer is None or not getattr(self.args, "save", None):
+            return
+        path = os.path.join(self.args.save, f"rollout/sample_mixer_state_dict_{rollout_id}.pt")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        torch.save(self._sample_mixer.state_dict(), path)
+
+    def load(self, rollout_id: int | None = None) -> None:
+        if self._sample_mixer is None or not getattr(self.args, "load", None):
+            return
+        path = os.path.join(self.args.load, f"rollout/sample_mixer_state_dict_{rollout_id}.pt")
+        if not os.path.exists(path):
+            logger.info(f"Sample mixer state dict {path} not found; starting with fresh online estimates.")
+            return
+        self._sample_mixer.load_state_dict(torch.load(path, weights_only=False))
+        logger.info(f"Loaded sample mixer state dict from {path}")
 
     async def dispose(self) -> None:
         if (worker := self._worker) is None:
@@ -133,13 +159,32 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             return max(1, x // self.args.n_samples_per_prompt)
         return self.args.rollout_batch_size
 
-    def _submit_one_group(self) -> tuple[asyncio.Task, list[Sample]]:
-        samples = self.data_source.get_samples(1)
+    def _submit_one_group(self) -> tuple[asyncio.Task, tuple[list[Sample], str | None, float | None]]:
+        domain: str | None = None
+        dispatch_time: float | None = None
+        if self._sample_mixer is not None:
+            if not hasattr(self.data_source, "get_samples_for_domain"):
+                raise RuntimeError(
+                    f"--sample-mixer-ratios requires a DataSource implementing get_samples_for_domain, "
+                    f"got {type(self.data_source).__name__}"
+                )
+            domain = self._sample_mixer.select_domain_for_dispatch(group_budget=self._max_in_flight_groups())
+            samples = self.data_source.get_samples_for_domain(domain, 1)
+            dispatch_time = self._sample_mixer.on_dispatch(domain)
+        else:
+            samples = self.data_source.get_samples(1)
         self._scheduler.on_submit(samples)
         [prompt_group] = samples
-        return asyncio.create_task(self._generate_group(prompt_group)), prompt_group
+        task = asyncio.create_task(self._generate_group(prompt_group, domain=domain, dispatch_time=dispatch_time))
+        return task, (prompt_group, domain, dispatch_time)
 
-    async def _generate_group(self, prompt_group: list[Sample]) -> DataBufferInput:
+    async def _generate_group(
+        self,
+        prompt_group: list[Sample],
+        *,
+        domain: str | None = None,
+        dispatch_time: float | None = None,
+    ) -> DataBufferInput:
         result = await generate_and_rm_group(
             self.state,
             prompt_group,
@@ -147,21 +192,29 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             evaluation=False,
             sample_done_callback=self._scheduler.sample_done_callback,
         )
-        return DataBufferInput(prompt_group=prompt_group, group=result)
+        return DataBufferInput(prompt_group=prompt_group, group=result, domain=domain, dispatch_time=dispatch_time)
 
     async def _worker_loop(self) -> None:
-        active: dict[asyncio.Task, list[Sample]] = {}
+        active: dict[asyncio.Task, tuple[list[Sample], str | None, float | None]] = {}
         while True:
             await self._producer_resumed.wait()
             while self._scheduler.has_capacity(pending_groups=len(active), group_budget=self._max_in_flight_groups()):
-                task, prompt_group = self._submit_one_group()
-                active[task] = prompt_group
+                task, meta = self._submit_one_group()
+                active[task] = meta
             done, _ = await self._scheduler.wait_for_progress(set(active))
             for task in done:
-                entry = self._collect_group_result(task, active.pop(task))
+                prompt_group, domain, dispatch_time = active.pop(task)
+                entry = self._collect_group_result(task, prompt_group, domain=domain, dispatch_time=dispatch_time)
                 await self._output.put(entry)
 
-    def _collect_group_result(self, task: asyncio.Task, prompt_group: list[Sample]) -> DataBufferInput:
+    def _collect_group_result(
+        self,
+        task: asyncio.Task,
+        prompt_group: list[Sample],
+        *,
+        domain: str | None = None,
+        dispatch_time: float | None = None,
+    ) -> DataBufferInput:
         if not task.cancelled():
             return task.result()
 
@@ -172,6 +225,8 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         return DataBufferInput(
             prompt_group=prompt_group,
             group=[replace(sample, status=Sample.Status.ABORTED) for sample in prompt_group],
+            domain=domain,
+            dispatch_time=dispatch_time,
         )
 
     # -------------------------- consumer --------------------------
