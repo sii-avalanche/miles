@@ -3,6 +3,7 @@ Utils to integrate SGLang's `/generate` endpoint with RL things like Sample.
 """
 
 from copy import deepcopy
+import os
 from typing import Any
 
 import numpy as np
@@ -168,6 +169,16 @@ def get_indexer_topk_from_response(args, output, sample):
     info = output["meta_info"].get("indexer_topk")
     if info is None:
         return None
+    if isinstance(info, dict) and info.get("format") in ("indexer-zstd-v1", "indexer-zstd-v2"):
+        sample.rollout_indexer_refs = [info]
+        return None
+    replay_dir = os.environ.get("SGLANG_INDEXER_REPLAY_DIR", "").strip()
+    if replay_dir:
+        raise RuntimeError(
+            f"SGLANG_INDEXER_REPLAY_DIR={replay_dir!r} is configured, but SGLang returned raw inline "
+            f"indexer_topk instead of an indexer-zstd-v1/v2 manifest dict (len(tokens)={len(sample.tokens)}). "
+            "Ensure SGLANG_INDEXER_REPLAY_DIR is exported to all SGLang engine workers."
+        )
     num_layers = output["meta_info"].get("indexer_topk_num_layers")
     assert num_layers is not None, (
         "Server returned indexer_topk without indexer_topk_num_layers; "

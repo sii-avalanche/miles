@@ -16,7 +16,9 @@ def spec_rollout_executor(args) -> ServeWorkerSpec:
     return ServeWorkerSpec(
         name=ROLLOUT_EXECUTOR_POOL_ID,
         port_infos=[],
-        env_var=lambda _ctx: {},
+        env_var=lambda _ctx: {
+            "MALLOC_ARENA_MAX": "4",
+        },
         scheduling=SchedulingSpec(
             num_cells=1,
             num_workers_per_cell=1,

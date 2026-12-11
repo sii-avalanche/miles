@@ -1,4 +1,6 @@
 import asyncio
+import ctypes
+import gc
 import logging
 import time
 from collections import defaultdict
@@ -141,6 +143,21 @@ class RolloutExecutor:
 
     # -------------------------- data generation -----------------------------
 
+    async def generate_only(self, rollout_id: int) -> dict:
+        """Run the rollout function without building or transporting training tensors."""
+        assert self.args.debug_rollout_only and self.args.rollout_external
+        self.rollout_id = rollout_id
+        if not self.use_legacy_rollout_v1:
+            result = await asyncio.to_thread(
+                call_rollout_function, self.generate_rollout, RolloutFnTrainInput(rollout_id=rollout_id)
+            )
+        else:
+            result = await asyncio.to_thread(
+                call_rollout_fn, self.generate_rollout, self.args, rollout_id, self.data_source, evaluation=False
+            )
+        logger.info("External rollout-only sweep completed: rollout_id=%s metrics=%s", rollout_id, result.metrics)
+        return result.metrics or {}
+
     @event_logger_context(lambda _self, rollout_id, trainer_model_id=None: dict(rollout_id=rollout_id))
     async def get(self, rollout_id: int, trainer_model_id: str | None = None) -> RolloutDataPack:
         start_time = time.time()
@@ -187,6 +204,12 @@ class RolloutExecutor:
             data_ref = split_train_data_by_dp(
                 self.args, data, self._train_parallel_configs_of_model_id[trainer_model_id]
             )
+        del data
+        gc.collect()
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
         return RolloutDataPack(sample_indices=sample_indices, data_ref=data_ref)
 
     async def eval(

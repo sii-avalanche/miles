@@ -30,6 +30,9 @@ def save_debug_train_data_for_rank(args, *, rollout_id, rollout_data, rank, cp_r
     ``cp_rank`` / ``cp_size`` are passed in for the same reason ``rank`` is:
     this runs outside the process group in tests and offline tools.
     """
+    max_rollout_id = getattr(args, "save_debug_rollout_data_max_rollout_id", None)
+    if max_rollout_id is not None and rollout_id > max_rollout_id:
+        return
     if (path_template := args.save_debug_train_data) is not None:
         path = Path(path_template.format(rollout_id=rollout_id, rank=rank))
         logger.info(f"Save debug train data to {path}")

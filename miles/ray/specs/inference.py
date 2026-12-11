@@ -384,7 +384,11 @@ def _compute_spec_inference_engine(
             num_gpus_per_engine=server_group_config.num_gpus_per_engine,
             gpu_offset=server_group_config.gpu_offset
             + ctx.cell_index * scheduling.num_workers_per_cell * scheduling.num_gpu_slots_per_worker,
-            sglang_api_key=server_group_config.overrides.get("api_key", args.sglang_api_key),
+            sglang_api_key=server_group_config.overrides.get(
+                "admin_api_key",
+                getattr(args, "sglang_admin_api_key", None)
+                or server_group_config.overrides.get("api_key", args.sglang_api_key),
+            ),
             needs_offload=server_group_config.needs_offload,
             update_weights=model_cfg.update_weights,
         ),
@@ -408,13 +412,16 @@ def compute_inference_engine_env_vars(args) -> dict[str, str]:
             "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
             "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
             "SGLANG_EXPOSE_OWN_ENV_VARS": "1",
+            # Keep uvicorn server-side idle timeout (180s) >> client keepalive_expiry (3.0s)
+            # across 160-engine weight-sync fan-outs to eliminate 5.0s Keep-Alive close races.
+            "SGLANG_TIMEOUT_KEEP_ALIVE": "180",
         }.items()
     }
     if args.dumper_enable or args.dumper_inference:
         from miles.utils import dumper_utils
 
         env_vars.update(dumper_utils.get_sglang_env(args))
-    for name in ("LOG_DIR", "RUN_DIR"):
+    for name in ("LOG_DIR", "RUN_DIR", "SGLANG_INDEXER_REPLAY_DIR", "SGLANG_INDEXER_WRITER_THREADS"):
         if value := os.environ.get(name):
             env_vars[name] = value
     # Match the trainer's temperature-scaled logprobs on every worker,

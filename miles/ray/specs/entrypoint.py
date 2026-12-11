@@ -11,6 +11,7 @@ def compute_specs(args) -> list[BaseWorkerSpec]:
 
 
 def _compute_all_specs(args) -> list[BaseWorkerSpec]:
+    external_rollout_only = args.debug_rollout_only and args.rollout_external
     return [
         rollout.spec_rollout_executor(args),
         inference.spec_inference_controller(args),
@@ -18,8 +19,8 @@ def _compute_all_specs(args) -> list[BaseWorkerSpec]:
         *inference.specs_inference_registration_reporter(args),
         inference.spec_session_server(args),
         *inference.specs_inference_engine(args),
-        *train.specs_trainer_controller(args),
-        *train.specs_trainer(args),
+        *(train.specs_trainer_controller(args) if not external_rollout_only else []),
+        *(train.specs_trainer(args) if not external_rollout_only else []),
     ]
 
 

@@ -10,6 +10,7 @@ from miles.ray.placement_group import (
     maybe_start_api_server,
     update_weights,
 )
+from miles.ray.rollout.driver import run_external_rollout_only
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.utils.arguments import parse_args
 from miles.utils.async_utils import Disposer, with_disposer
@@ -23,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 
 async def train(args, *, disposer: Disposer):
+    if args.debug_rollout_only and args.rollout_external:
+        return await run_external_rollout_only(args, disposer=disposer)
     assert not args.fully_async, "--fully-async requires the async driver: run train_async.py"
     _worker_manager = init_orchestration_script(args, disposer=disposer)
 

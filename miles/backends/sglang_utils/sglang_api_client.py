@@ -13,6 +13,7 @@ def _compute_headers(api_key: str | None) -> dict[str, str]:
     return {
         "Content-Type": "application/json; charset=utf-8",
         "Authorization": f"Bearer {api_key}",
+        "Connection": "close",
     }
 
 
@@ -60,25 +61,57 @@ class SGLangApiClient:
     server_url: str
     api_key: str | None = None
 
+    # Endpoints whose handler participates in an NCCL collective on the SGLang scheduler.
+    # Single-engine retries after any request bytes may have reached uvicorn are unsafe
+    # ("never a bucket RPC", recovery.py): a duplicate POST queues an extra collective
+    # entry in SGLang's ZMQ pipe, shifting subsequent buckets and deadlocking NCCL.
+    _COLLECTIVE_ENDPOINTS = frozenset(
+        {
+            "update_weights_from_distributed",
+            "init_weights_update_group",
+            "load_lora_adapter_from_distributed",
+        }
+    )
+    _PRE_SEND_TRANSPORT_ERRORS = (
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.PoolTimeout,
+    )
+
     @property
     def _headers(self) -> dict[str, str]:
         return _compute_headers(self.api_key)
 
     async def _make_request(self, endpoint: str, payload: dict | None = None, *, timeout: float | None = None):
-        """Make a POST request to the specified endpoint with the given payload.
-
-        Args:
-            endpoint: The API endpoint to call
-            payload: The JSON payload to send (default: empty dict)
-
-        Returns:
-            The JSON response from the server
-        """
+        """Make a POST request to the specified endpoint with the given payload."""
         url = f"{self.server_url}/{endpoint}"
         bound: dict[str, float] = {} if timeout is None else dict(timeout=timeout)
-        response = await GeneralHttpClientProvider.client().post(
-            url, json=payload or {}, headers=self._headers, **bound
+        retryable_errors = (
+            self._PRE_SEND_TRANSPORT_ERRORS
+            if endpoint in self._COLLECTIVE_ENDPOINTS
+            else httpx.TransportError
         )
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = await GeneralHttpClientProvider.client().post(
+                    url, json=payload or {}, headers=self._headers, **bound
+                )
+                break
+            except retryable_errors as exc:
+                last_exc = exc
+                if attempt == 2:
+                    raise
+                logger.warning(
+                    "Transient transport error on POST %s (attempt %d/3: %r); retrying on fresh connection.",
+                    url,
+                    attempt + 1,
+                    exc,
+                )
+                await asyncio.sleep(0.2 * (attempt + 1))
+        else:
+            assert last_exc is not None
+            raise last_exc
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
@@ -88,6 +121,40 @@ class SGLangApiClient:
         if not response.content:
             return None
         return response.json()
+
+    async def _make_get_request(
+        self,
+        endpoint: str,
+        *,
+        params: dict | None = None,
+        timeout: float | None = 30.0,
+    ) -> httpx.Response:
+        """Make an idempotent GET request with transient transport error retries."""
+        url = f"{self.server_url}/{endpoint.lstrip('/')}"
+        bound: dict[str, object] = {}
+        if params is not None:
+            bound["params"] = params
+        if timeout is not None:
+            bound["timeout"] = timeout
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                return await GeneralHttpClientProvider.client().get(
+                    url, headers=self._headers, **bound
+                )
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt == 2:
+                    raise
+                logger.warning(
+                    "Transient transport error on GET %s (attempt %d/3: %r); retrying on fresh connection.",
+                    url,
+                    attempt + 1,
+                    exc,
+                )
+                await asyncio.sleep(0.2 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
 
     async def health_generate(self, timeout: float = 5.0) -> bool:
         """Run /health_generate on the underlying SGLang HTTP server.
@@ -158,11 +225,7 @@ class SGLangApiClient:
         return response.json()
 
     async def get_server_info(self):
-        response = await GeneralHttpClientProvider.client().get(
-            f"{self.server_url}/server_info",
-            headers=self._headers,
-            timeout=5.0,
-        )
+        response = await self._make_get_request("server_info", timeout=30.0)
         response.raise_for_status()
         return response.json()
 
@@ -261,10 +324,8 @@ class SGLangApiClient:
 
     async def get_weight_version(self):
         # new sglang change api from /get_weight_version to /model_info
-        for endpoint in ("/model_info", "/get_weight_version"):
-            response = await GeneralHttpClientProvider.client().get(
-                f"{self.server_url}{endpoint}", headers=self._headers
-            )
+        for endpoint in ("model_info", "get_weight_version"):
+            response = await self._make_get_request(endpoint, timeout=30.0)
             if response.status_code == 200:
                 return response.json()["weight_version"]
         response.raise_for_status()
@@ -333,7 +394,7 @@ class SGLangApiClient:
         return await self._make_request("update_weights_from_disk", payload)
 
     async def init_weights_update_group(
-        self, master_address, master_port, rank_offset, world_size, group_name, backend
+        self, master_address, master_port, rank_offset, world_size, group_name, backend, *, timeout=None
     ):
         return await self._make_request(
             "init_weights_update_group",
@@ -345,15 +406,17 @@ class SGLangApiClient:
                 "group_name": group_name,
                 "backend": backend,
             },
+            **({"timeout": timeout} if timeout is not None else {}),
         )
 
-    async def destroy_weights_update_group(self, group_name):
+    async def destroy_weights_update_group(self, group_name, *, timeout=None):
         try:
             return await self._make_request(
                 "destroy_weights_update_group",
                 {
                     "group_name": group_name,
                 },
+                **({"timeout": timeout} if timeout is not None else {}),
             )
         except httpx.HTTPError:
             # catch the case there the engine is just created and does not have the group.
@@ -388,20 +451,10 @@ class SGLangApiClient:
         )
 
     async def pause_generation(self, mode: str = "retract"):
-        response = await GeneralHttpClientProvider.client().post(
-            f"{self.server_url}/pause_generation",
-            json={"mode": mode},
-            headers=self._headers,
-        )
-        response.raise_for_status()
-        return response
+        return await self._make_request("pause_generation", {"mode": mode})
 
     async def continue_generation(self):
-        response = await GeneralHttpClientProvider.client().post(
-            f"{self.server_url}/continue_generation", json={}, headers=self._headers
-        )
-        response.raise_for_status()
-        return response
+        return await self._make_request("continue_generation", {})
 
     async def abort_all_requests(self, timeout: float | None = None):
         return await self._make_request("abort_request", {"abort_all": True}, timeout=timeout)
@@ -410,6 +463,10 @@ class SGLangApiClient:
         """Open a weight-update session on the engine. sync_base=False declares an
         adapter-only session (no quant unpack; base tensors rejected)."""
         return await self._make_request("begin_weight_update", {"selector": selector, "sync_base": sync_base})
+
+    async def abort_weight_update(self):
+        """Close an incomplete session without publishing its pending version."""
+        return await self._make_request("end_weight_update", {"abort": True}, timeout=60.0)
 
     async def end_weight_update(self, expected_lora_checksums=None):
         """Close the weight-update session: re-finalize base weights (sync_base

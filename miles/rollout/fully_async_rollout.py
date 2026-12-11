@@ -208,6 +208,33 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         target_data_size = args.rollout_batch_size
         data: list[Group] = []
         do_print = True
+        if getattr(args, "save_debug_rollout_data", None) is not None:
+            try:
+                from miles.ray.rollout.debug_data import load_debug_rollout_groups
+
+                resumed_groups = load_debug_rollout_groups(
+                    args,
+                    rollout_id=input.rollout_id,
+                    max_groups=target_data_size,
+                    trainer_model_id=input.trainer_model_id,
+                )
+                if resumed_groups:
+                    data.extend(resumed_groups)
+                    do_print = False
+            except Exception as exc:
+                logger.warning(
+                    "Failed to reload incremental debug rollout groups for rollout_id=%s: %s",
+                    input.rollout_id,
+                    exc,
+                )
+
+        self._output.report_pool(
+            "batch_start",
+            rollout_id=input.rollout_id,
+            trainer_model_id=input.trainer_model_id,
+            batch_groups=len(data),
+            batch_target_groups=target_data_size,
+        )
 
         while len(data) < target_data_size:
             entry = await self._next_group(
@@ -226,6 +253,30 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                 do_print = False
 
             data.append(entry.group)
+            if getattr(args, "save_debug_rollout_data", None) is not None:
+                try:
+                    from miles.ray.rollout.debug_data import save_debug_rollout_group
+
+                    save_debug_rollout_group(
+                        args,
+                        entry.group,
+                        rollout_id=input.rollout_id,
+                        group_idx=len(data) - 1,
+                        trainer_model_id=input.trainer_model_id,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to save incremental debug rollout group %d for rollout_id=%s: %s",
+                        len(data) - 1,
+                        input.rollout_id,
+                        exc,
+                    )
+            self._output.report_pool(
+                "batch_progress",
+                rollout_id=input.rollout_id,
+                trainer_model_id=input.trainer_model_id,
+                batch_groups=len(data),
+            )
 
         sample = first_sample(data[-1])
         logger.info(
@@ -240,7 +291,12 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         if self._sample_filter is not None:
             self._sample_filter(args, data)
 
-        self._output.report_pool("batch_ready", rollout_id=input.rollout_id, trainer_model_id=input.trainer_model_id)
+        self._output.report_pool(
+            "batch_ready",
+            rollout_id=input.rollout_id,
+            trainer_model_id=input.trainer_model_id,
+            batch_groups=len(data),
+        )
         return RolloutFnTrainOutput(samples=data, metrics=self._output.get_metrics(input.trainer_model_id))
 
     def _recycle(self, prompt_group: list[Sample]) -> None:

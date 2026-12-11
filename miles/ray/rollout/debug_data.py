@@ -118,7 +118,11 @@ def load_debug_rollout_data(args, rollout_id: int) -> tuple[list[Sample], dict]:
 def _sample_to_debug_dict(args, sample: Sample):
     data = sample.to_dict()
     routed_experts = data.get("rollout_routed_experts")
-    if routed_experts is not None and (is_boxed_ray_ref(routed_experts) or isinstance(routed_experts, str)):
+    if routed_experts is not None and (
+        is_boxed_ray_ref(routed_experts)
+        or isinstance(routed_experts, str)
+        or (hasattr(routed_experts, "dtype") and str(routed_experts.dtype) != "int32")
+    ):
         data["rollout_routed_experts"] = resolve_routed_experts(
             routed_experts,
             len(sample.tokens) - 1,
@@ -128,6 +132,11 @@ def _sample_to_debug_dict(args, sample: Sample):
     return data
 
 
+def _within_debug_dump_limit(args, rollout_id: int) -> bool:
+    max_rollout_id = getattr(args, "save_debug_rollout_data_max_rollout_id", None)
+    return max_rollout_id is None or rollout_id <= max_rollout_id
+
+
 def save_debug_rollout_data(
     args, data, rollout_id, evaluation: bool, metadata: dict | None = None, trainer_model_id: str | None = None
 ) -> None:
@@ -135,16 +144,195 @@ def save_debug_rollout_data(
     if (path_template := args.save_debug_rollout_data) is not None:
         stem = _compute_dump_stem(rollout_id, evaluation=evaluation, trainer_model_id=trainer_model_id)
         path = _format_dump_path(path_template, stem=stem)
-        logger.info(f"Save debug rollout data to {path}")
-        path.parent.mkdir(parents=True, exist_ok=True)
 
-        samples = [sample for info in data.values() for sample in info["samples"]] if evaluation else list(data)
+        samples = (
+            [sample for info in data.values() for sample in _flatten_samples(info["samples"])]
+            if evaluation
+            else _flatten_samples(data)
+        )
         save_debug_trajectory_data(args, samples, rollout_id, evaluation, trainer_model_id=trainer_model_id)
         save_dashboard_columns(samples, path.parent.parent / "dashboard_columns" / f"rollout_{stem}.parquet")
 
+        if not _within_debug_dump_limit(args, rollout_id):
+            logger.info(
+                "Skip saving debug rollout .pt for rollout_id=%s (> save_debug_rollout_data_max_rollout_id=%s)",
+                rollout_id,
+                args.save_debug_rollout_data_max_rollout_id,
+            )
+            return
+
+        logger.info(f"Save debug rollout data to {path}")
+        path.parent.mkdir(parents=True, exist_ok=True)
         # TODO may improve the format
         dump_data = dict(samples=[_sample_to_debug_dict(args, sample) for sample in samples])
         torch.save(dict(rollout_id=rollout_id, metadata=metadata or {}, **dump_data), path)
+
+
+def _flatten_samples(node) -> list[Sample]:
+    out: list[Sample] = []
+
+    def _walk(item):
+        if isinstance(item, list):
+            for sub in item:
+                _walk(sub)
+        else:
+            out.append(item)
+
+    _walk(node)
+    return out
+
+
+def save_debug_rollout_group(
+    args,
+    group: list[Sample],
+    *,
+    rollout_id: int,
+    group_idx: int,
+    trainer_model_id: str | None = None,
+) -> Path | None:
+    """Incrementally persist a single accepted (non-zero-variance) rollout group to disk.
+
+    Writes atomically under ``<save_dir>/partial_groups/rollout_<stem>/group_<idx>_prompt<index>.pt``
+    using the same sample schema as ``save_debug_rollout_data`` without mutating in-memory samples.
+    """
+    path_template = getattr(args, "save_debug_rollout_data", None)
+    if path_template is None or not _within_debug_dump_limit(args, rollout_id):
+        return None
+    flat_group = _flatten_samples(group)
+    stem = _compute_dump_stem(rollout_id, evaluation=False, trainer_model_id=trainer_model_id)
+    base_path = _format_dump_path(path_template, stem=stem)
+    out_dir = base_path.parent / "partial_groups" / f"rollout_{stem}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    first_idx = getattr(flat_group[0], "index", group_idx) if flat_group else group_idx
+    path = out_dir / f"group_{group_idx:04d}_prompt{first_idx}.pt"
+    tmp_path = out_dir / f".{path.name}.tmp"
+    dump_data = dict(
+        rollout_id=rollout_id,
+        group_idx=group_idx,
+        metadata={"partial_group": True, "group_idx": group_idx, "first_sample_index": first_idx},
+        samples=[_sample_to_debug_dict(args, sample) for sample in flat_group],
+    )
+    torch.save(dump_data, tmp_path)
+    tmp_path.replace(path)
+    logger.info(f"Saved incremental debug rollout group {group_idx} ({len(flat_group)} samples) to {path}")
+    return path
+
+
+def load_debug_rollout_groups(
+    args,
+    *,
+    rollout_id: int,
+    max_groups: int | None = None,
+    trainer_model_id: str | None = None,
+) -> list[list[Sample]]:
+    """Reload incrementally persisted non-zero-variance rollout groups for ``rollout_id``."""
+    path_template = getattr(args, "save_debug_rollout_data", None)
+    if path_template is None:
+        return []
+    stem = _compute_dump_stem(rollout_id, evaluation=False, trainer_model_id=trainer_model_id)
+    base_path = _format_dump_path(path_template, stem=stem)
+    out_dir = base_path.parent / "partial_groups" / f"rollout_{stem}"
+    if not out_dir.is_dir():
+        return []
+
+    expected_n = getattr(args, "n_samples_per_prompt", None)
+    groups: list[list[Sample]] = []
+    for path in sorted(out_dir.glob("group_*.pt")):
+        if max_groups is not None and len(groups) >= max_groups:
+            break
+        try:
+            samples, _ = _load_rollout_data_file(path)
+        except Exception as exc:
+            logger.warning(f"Skipping unreadable partial rollout group {path}: {exc}")
+            continue
+        if expected_n is not None and len(samples) != expected_n:
+            logger.warning(
+                f"Skipping partial rollout group {path}: expected {expected_n} samples, got {len(samples)}"
+            )
+            continue
+        groups.append(samples)
+
+    if groups:
+        logger.info(
+            f"Resumed {len(groups)} incremental debug rollout groups for rollout_id={rollout_id} from {out_dir}"
+        )
+    return groups
+
+
+def save_debug_rollout_prompt_progress(
+    args,
+    samples: list[Sample],
+    *,
+    prompt_key: int | str,
+    target_size: int,
+) -> Path | None:
+    """Atomically save all completed samples of a prompt once non-zero reward variance appears.
+
+    Called on the sample that first creates non-zero variance and on every subsequent
+    completed sample of the same prompt (e.g. 2/8, 3/8, ..., 8/8), without waiting for
+    the whole group to finish.
+    """
+    path_template = getattr(args, "save_debug_rollout_data", None)
+    if path_template is None or not samples:
+        return None
+    max_rollout_id = getattr(args, "save_debug_rollout_data_max_rollout_id", None)
+    if max_rollout_id is not None:
+        if max_rollout_id < 0 or _format_dump_path(path_template, stem=str(max_rollout_id)).is_file():
+            return None
+    base_path = _format_dump_path(path_template, stem="0")
+    out_dir = base_path.parent / "partial_groups" / "by_prompt"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"prompt_{prompt_key}.pt"
+    tmp_path = out_dir / f".{path.name}.tmp"
+    dump_data = dict(
+        prompt_key=prompt_key,
+        completed_count=len(samples),
+        target_size=target_size,
+        metadata={
+            "partial_prompt": True,
+            "prompt_key": prompt_key,
+            "completed_count": len(samples),
+            "target_size": target_size,
+        },
+        samples=[_sample_to_debug_dict(args, sample) for sample in samples],
+    )
+    torch.save(dump_data, tmp_path)
+    tmp_path.replace(path)
+    logger.info(
+        f"Saved incremental nonzero-var prompt {prompt_key} ({len(samples)}/{target_size} samples) to {path}"
+    )
+    return path
+
+
+def load_debug_rollout_prompt_progress(
+    args,
+    *,
+    prompt_key: int | str,
+    expected_prompt=None,
+) -> list[Sample]:
+    """Load previously saved non-aborted samples for ``prompt_key`` from ``partial_groups/by_prompt/``."""
+    path_template = getattr(args, "save_debug_rollout_data", None)
+    if path_template is None:
+        return []
+    base_path = _format_dump_path(path_template, stem="0")
+    path = base_path.parent / "partial_groups" / "by_prompt" / f"prompt_{prompt_key}.pt"
+    if not path.is_file():
+        return []
+    try:
+        samples, _ = _load_rollout_data_file(path)
+    except Exception as exc:
+        logger.warning(f"Skipping unreadable partial prompt file {path}: {exc}")
+        return []
+    valid = [s for s in samples if getattr(s, "status", None) != Sample.Status.ABORTED]
+    if not valid:
+        return []
+    if expected_prompt is not None and valid[0].prompt is not None and valid[0].prompt != expected_prompt:
+        logger.warning(
+            f"Skipping partial prompt file {path}: saved prompt does not match current prompt for prompt_key={prompt_key}"
+        )
+        return []
+    logger.info(f"Resumed {len(valid)} saved samples for prompt_key={prompt_key} from {path}")
+    return valid
 
 
 def _format_dump_path(path_template: str, *, stem: str) -> Path:

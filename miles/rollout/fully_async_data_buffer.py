@@ -8,13 +8,21 @@ Every group-level decision lives here — what to keep, what to hand to
 """
 
 import asyncio
+import json
 import logging
+import os
 import random
+import sys
+import time
+import uuid
 from abc import ABC, abstractmethod
 from argparse import ArgumentParser, Namespace
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from pathlib import Path
+
+import torch
 
 from miles.backends.megatron_utils.megatron_config import resolve_megatron_config
 from miles.dashboard import hooks as dashboard_hooks
@@ -27,6 +35,7 @@ from miles.rollout.filter_hub.common_filters import (
     group_weight_version_stats,
 )
 from miles.utils.function_registry import load_function
+from miles.utils.sample_replay_spool import cleanup_samples_replay_spool
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -56,6 +65,35 @@ def add_data_buffer_arguments(parser: ArgumentParser) -> None:
 
 
 # =================================== shared ===================================
+
+
+def _resolve_lightweight_monitor_dir(args: Namespace) -> Path | None:
+    """Locate a lightweight monitor sidecar dir on mounted workspace GPFS (zero tensor dumps)."""
+    try:
+        candidates: list[Path] = []
+        if env_dir := os.environ.get("AVATRAIN_MONITOR_DIR"):
+            candidates.append(Path(env_dir))
+        for raw in (os.environ.get("PYTHONPATH", "").split(os.pathsep) + list(sys.path)):
+            if not raw:
+                continue
+            p = Path(raw)
+            if "/exp/run/" in p.as_posix() and p.is_dir() and os.access(p, os.W_OK):
+                candidates.append(p / ".rl_monitor")
+                break
+        if run_dir := os.environ.get("RUN_DIR"):
+            rp = Path(run_dir)
+            if rp.is_dir() and os.access(rp, os.W_OK):
+                candidates.append(rp / ".rl_monitor")
+        if not candidates:
+            return None
+        target = candidates[0]
+        rec_run = ((getattr(args, "avacore_config", None) or {}).get("record") or {}).get("run")
+        if rec_run:
+            target = target / str(rec_run)
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    except Exception:
+        return None
 
 
 def first_sample(group: Group) -> Sample:
@@ -156,7 +194,10 @@ class DefaultDataBuffer(DataBuffer):
         self._published_version: int | None = None
         self._queued_versions: list[tuple[int | None, int]] = []
         self._version_counts = Counter()
+        self._batch_version_counts = Counter()
         self._mixed_groups = 0
+        self._batch_progress = {}
+        self._monitor_dir = _resolve_lightweight_monitor_dir(args)
 
         self._metric_gatherer = MetricGatherer()
         self._metric_aborted_groups = 0
@@ -169,36 +210,131 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_samples = 0
         self._metric_selected_versioned_samples = 0
 
+        cache_dir = getattr(args, "async_data_buffer_cache_dir", None)
+        self._cache_dir: Path | None = None
+        self._entry_cache_paths: list[Path | None] = []
+        if cache_dir:
+            base = Path(cache_dir)
+            self._cache_dir = base / self._trainer_model_id if self._trainer_model_id else base
+            self._cache_dir.mkdir(parents=True, exist_ok=True)
+            self._load_cached_groups()
+
+    def _load_cached_groups(self) -> None:
+        if self._cache_dir is None:
+            return
+        loaded = 0
+        for path in sorted(self._cache_dir.glob("group_*.pt")):
+            if len(self._buffer) >= self._capacity:
+                break
+            try:
+                entry = torch.load(path, weights_only=False)
+                if not isinstance(entry, DataBufferInput):
+                    logger.warning("Skipping invalid async buffer cache file %s (unexpected type %s)", path, type(entry))
+                    continue
+            except Exception as exc:
+                logger.warning("Failed to load async buffer cache file %s: %s", path, exc)
+                continue
+            self._buffer.append(entry)
+            self._entry_cache_paths.append(path)
+            stats = group_weight_version_stats(entry.group)
+            mixed = int(stats.oldest_version != stats.newest_version)
+            self._queued_versions.append((stats.oldest_version, mixed))
+            self._version_counts[stats.oldest_version] += 1
+            self._mixed_groups += mixed
+            loaded += 1
+        if loaded:
+            logger.info("Restored %d cached finished groups from %s", loaded, self._cache_dir)
+            self.report_pool("restore")
+
+    def _persist_group(self, entry: DataBufferInput) -> Path | None:
+        if self._cache_dir is None:
+            return None
+        name = f"group_{time.time_ns()}_{uuid.uuid4().hex[:8]}.pt"
+        target = self._cache_dir / name
+        tmp = self._cache_dir / f".{name}.tmp"
+        try:
+            torch.save(entry, tmp)
+            os.replace(tmp, target)
+            return target
+        except Exception as exc:
+            logger.warning("Failed to persist async buffer group to %s: %s", target, exc)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+    @staticmethod
+    def _remove_cached_group(path: Path | None) -> None:
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Failed to remove consumed async buffer cache file %s: %s", path, exc)
+
     def report_pool(self, event: str, *, trainer_model_id: str | None = None, **details) -> None:
+        if event == "batch_start":
+            self._batch_version_counts.clear()
+        for key in ("batch_groups", "batch_target_groups"):
+            if key in details:
+                self._batch_progress[key] = details.pop(key)
         if event == "weight_published":
             self._published_version = details.pop("current_version")
+        versions_dict = {str(k) if k is not None else "unknown": v for k, v in self._version_counts.items() if v}
+        batch_versions_dict = {
+            str(k) if k is not None else "unknown": v for k, v in self._batch_version_counts.items() if v
+        }
         if self._dashboard_enabled:
             dashboard_hooks.report_data_buffer(
                 len(self._buffer),
                 capacity=self._capacity,
                 current_version=self._published_version,
-                versions={str(k) if k is not None else "unknown": v for k, v in self._version_counts.items() if v},
+                versions=versions_dict,
                 mixed_groups=self._mixed_groups,
                 trainer_model_id=self._trainer_model_id,
                 event=event,
+                **self._batch_progress,
                 **details,
             )
+        if self._monitor_dir is not None:
+            try:
+                rec = {
+                    "ts": time.time(),
+                    "event": event,
+                    "length": len(self._buffer),
+                    "capacity": self._capacity,
+                    "current_version": self._published_version,
+                    "versions": versions_dict,
+                    "batch_versions": batch_versions_dict,
+                    "mixed_groups": self._mixed_groups,
+                    "trainer_model_id": self._trainer_model_id,
+                    **self._batch_progress,
+                    **details,
+                }
+                with (self._monitor_dir / "data_buffer.jsonl").open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+        if event == "batch_ready":
+            self._batch_version_counts.clear()
 
     async def put(self, input: DataBufferInput) -> None:
         if not self._preput_filter(input):
+            cleanup_samples_replay_spool(input.group)
             return
 
         async with self._cond:
             while len(self._buffer) >= self._capacity:
                 await self._cond.wait()
             self._buffer.append(input)
-            if self._dashboard_enabled:
-                stats = group_weight_version_stats(input.group)
-                mixed = int(stats.oldest_version != stats.newest_version)
-                self._queued_versions.append((stats.oldest_version, mixed))
-                self._version_counts[stats.oldest_version] += 1
-                self._mixed_groups += mixed
-                self.report_pool("put")
+            self._entry_cache_paths.append(self._persist_group(input))
+            stats = group_weight_version_stats(input.group)
+            mixed = int(stats.oldest_version != stats.newest_version)
+            self._queued_versions.append((stats.oldest_version, mixed))
+            self._version_counts[stats.oldest_version] += 1
+            self._mixed_groups += mixed
+            self.report_pool("put")
             self._cond.notify_all()
 
     def _preput_filter(self, input: DataBufferInput) -> bool:
@@ -232,13 +368,16 @@ class DefaultDataBuffer(DataBuffer):
                     await self._cond.wait()
                 idx = 0 if self._sampling_mode == "fifo" else self._rng.randrange(len(self._buffer))
                 entry = self._buffer.pop(idx)
-                if self._dashboard_enabled:
+                cache_path = self._entry_cache_paths.pop(idx)
+                self._remove_cached_group(cache_path)
+                if idx < len(self._queued_versions):
                     version, mixed = self._queued_versions.pop(idx)
                     self._version_counts[version] -= 1
-                    if not self._version_counts[version]:
-                        del self._version_counts[version]
-                    self._mixed_groups -= mixed
-                    self.report_pool("get")
+                    if self._version_counts[version] <= 0:
+                        self._version_counts.pop(version, None)
+                    self._mixed_groups = max(0, self._mixed_groups - mixed)
+                else:
+                    version = None
                 self._cond.notify_all()  # wake producers blocked on a full buffer
 
                 version_stats = group_weight_version_stats(entry.group)
@@ -248,9 +387,12 @@ class DefaultDataBuffer(DataBuffer):
                         logger.info(f"Filtered stale group ({staleness=} > max={self._args.max_weight_staleness})")
                         self._metric_stale_groups += 1
                         self.report_pool("reject", reason="stale")
+                        cleanup_samples_replay_spool(entry.group)
                         self._unused_handler_fn(entry.prompt_group)
                         continue
                     self._metric_consumed_staleness.append(staleness)
+                self._batch_version_counts[version if version is not None else version_stats.oldest_version] += 1
+                self.report_pool("get")
                 self._record_selected_version_stats(version_stats, current_version)
                 return entry
 

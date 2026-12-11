@@ -17,6 +17,9 @@ def validate_score_centering_args(args: Namespace) -> None:
     low, high = args.score_centering_mis_low, args.score_centering_mis_high
     if not (math.isfinite(low) and math.isfinite(high) and 0 < low <= high):
         raise ValueError("Score-centering MIS bounds must be finite with 0 < low <= high")
+    state_kl_threshold = getattr(args, "score_centering_state_kl_mask_threshold", None)
+    if state_kl_threshold is not None and (not math.isfinite(state_kl_threshold) or state_kl_threshold < 0):
+        raise ValueError("--score-centering-state-kl-mask-threshold must be finite and non-negative")
     validate_rollout_topk_logprobs_sampling(
         {"top_k": args.rollout_top_k},
         temperature=args.rollout_temperature,

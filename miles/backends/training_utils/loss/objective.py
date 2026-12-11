@@ -8,6 +8,11 @@ from miles.backends.training_utils.loss.hub.logit_processors import get_log_prob
 from miles.backends.training_utils.loss.hub.losses import get_loss_function
 from miles.backends.training_utils.loss.hub.math_utils import compute_approx_kl
 from miles.backends.training_utils.loss.hub.opd import apply_opd_kl_to_advantages
+from miles.backends.training_utils.loss.hub.turn_credit import (
+    combine_turn_advantages,
+    shape_turn_weights,
+    turn_reward_anneal_scale,
+)
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.audit_utils.event_logger.logger import get_event_logger, is_event_logger_initialized
 from miles.utils.audit_utils.event_logger.models import TrainAdvantageComputationEvent
@@ -28,6 +33,8 @@ def _detach_rollout_tensor_list(rollout_data: RolloutBatch, key: str) -> list[to
 def compute_advantages_and_returns(
     args: Namespace,
     rollout_data: RolloutBatch,
+    *,
+    rollout_id: int | None = None,
 ) -> None:
     """Compute advantages and returns in-place based on `args.advantage_estimator`.
 
@@ -122,15 +129,38 @@ def compute_advantages_and_returns(
         advantages = normalize_advantages(args, advantages, loss_masks, total_lengths, response_lengths, max_seq_lens)
 
     if (weights := rollout_data.get("turn_advantage_weights")) is not None:
+        mode = getattr(args, "turn_reward_mode", "multiplicative")
+        length_norm = getattr(args, "turn_reward_length_norm", "none")
+        length_ref = getattr(args, "turn_reward_length_ref", 256.0)
+        center = getattr(args, "turn_reward_center", False)
+        l1_cap = getattr(args, "turn_reward_l1_cap", None)
+        anneal_scale = turn_reward_anneal_scale(
+            rollout_id=rollout_id,
+            start_step=getattr(args, "turn_reward_anneal_start_step", 0),
+            end_step=getattr(args, "turn_reward_anneal_end_step", None),
+        )
+        if length_norm != "none" or center or l1_cap is not None or anneal_scale != 1.0:
+            full_weights = [
+                shape_turn_weights(
+                    w,
+                    mask,
+                    length_norm=length_norm,
+                    length_ref=length_ref,
+                    center=center,
+                    l1_cap=l1_cap,
+                    anneal_scale=anneal_scale,
+                )
+                for w, mask in zip(weights, loss_masks, strict=True)
+            ]
+        else:
+            full_weights = [torch.as_tensor(w) for w in weights]
         local_weights = get_local_response_loss_masks(
-            total_lengths, response_lengths, [torch.as_tensor(w) for w in weights], args.qkv_format, max_seq_lens
+            total_lengths, response_lengths, full_weights, args.qkv_format, max_seq_lens
         )
         pairs = list(zip(advantages, local_weights, strict=True))
         if any(adv.shape != weight.shape for adv, weight in pairs):
             raise ValueError("Turn credit and local advantages must have the same shape")
-        advantages = [
-            torch.where(adv > 0, 1.0 + weight.to(adv), 1.0 - weight.to(adv)) * adv for adv, weight in pairs
-        ]
+        advantages = [combine_turn_advantages(adv, weight, mode=mode) for adv, weight in pairs]
 
     rollout_data["advantages"] = advantages
     rollout_data["returns"] = returns
@@ -226,14 +256,20 @@ def loss_function(
             loss = loss * parallel_state.cp.size
 
     per_datum = log.pop("per_datum", None) if batch.get("loss_fn") is not None else None
+    num_tokens_tensor = (
+        torch.as_tensor(num_tokens, dtype=torch.int64, device=logits.device).detach().clone()
+        if args.calculate_per_token_loss
+        else torch.tensor(1, dtype=torch.int64, device=logits.device)
+    )
     return (
         loss,
-        torch.tensor(num_tokens if args.calculate_per_token_loss else 1, device=logits.device),
+        num_tokens_tensor,
         {
             **({"per_datum": per_datum} if per_datum is not None else {}),
             "keys": list(log.keys()),
             "values": torch.tensor(
                 [num_samples if not args.calculate_per_token_loss else num_tokens] + list(log.values()),
+                dtype=torch.float64,
                 device=logits.device,
             ),
         },

@@ -198,6 +198,11 @@ class Disposer:
         exc: BaseException | None,
         exc_traceback: TracebackType | None,
     ) -> bool:
+        if exc is not None:
+            import sys
+            print("=== [Disposer] Unhandled exception before teardown ===", file=sys.stderr, flush=True)
+            traceback.print_exception(exc_type, exc, exc_traceback, file=sys.stderr)
+            sys.stderr.flush()
         return await self._stack.__aexit__(exc_type, exc, exc_traceback)
 
     def add(self, *items: Any) -> None:

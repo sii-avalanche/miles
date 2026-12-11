@@ -76,7 +76,45 @@ def apply_preput_filters(args: Namespace, dynamic_filter, samples: Group, **kwar
     if not output.keep:
         return output
 
+    output = apply_defect_group_filter(args, samples, **kwargs)
+    if not output.keep:
+        return output
+
     return call_dynamic_filter(dynamic_filter, args, samples, **kwargs)
+
+
+def _extract_sample_audit_tags(sample: Sample) -> set[str]:
+    tags: set[str] = set()
+    for container in (getattr(sample, "reward", None), getattr(sample, "metadata", None)):
+        if not isinstance(container, dict):
+            continue
+        candidates = [
+            container.get("audit_tags"),
+            (container.get("audit") or {}).get("tags") if isinstance(container.get("audit"), dict) else None,
+            ((container.get("metadata") or {}).get("audit") or {}).get("tags")
+            if isinstance(container.get("metadata"), dict)
+            and isinstance((container.get("metadata") or {}).get("audit"), dict)
+            else None,
+        ]
+        for raw in candidates:
+            if isinstance(raw, (list, tuple, set)):
+                tags.update(str(t) for t in raw)
+    return tags
+
+
+def apply_defect_group_filter(args: Namespace, samples: Group, **kwargs) -> FilterOutput:
+    """Abort entire group when >= threshold rollouts are tagged with a task/grader defect tag."""
+    threshold = getattr(args, "defect_group_abort_threshold", 3)
+    if threshold is None or threshold <= 0:
+        return FilterOutput(keep=True)
+    defect_tag = getattr(args, "defect_group_abort_tag", "verifier:env_or_grader_defect")
+    if not defect_tag:
+        return FilterOutput(keep=True)
+
+    defect_count = sum(1 for sample in iter_samples(samples) if defect_tag in _extract_sample_audit_tags(sample))
+    if defect_count >= threshold:
+        return FilterOutput(keep=False, reason=f"group_defect_{defect_count}_ge_{threshold}")
+    return FilterOutput(keep=True)
 
 
 def apply_aborted_filter(args: Namespace, samples: Group, **kwargs) -> FilterOutput:

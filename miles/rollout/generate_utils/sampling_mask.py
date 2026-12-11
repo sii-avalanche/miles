@@ -1,6 +1,9 @@
 from argparse import Namespace
 from collections.abc import Mapping, Sequence
 
+import numpy as np
+import torch
+
 from miles.utils.sampling_mask import RolloutSamplingMask
 from miles.utils.types import Sample
 
@@ -89,27 +92,103 @@ def _sampling_mask_from_supports(
     return RolloutSamplingMask.from_mask_list(supports)
 
 
-def append_sampling_metadata(
-    sample: Sample,
+def _decode_binary_sampling_metadata(
+    output_token_ids: Sequence[int],
+    supports: Mapping,
+    log_probs: Mapping,
+    sampling_logprobs_mode: str,
+) -> tuple[RolloutSamplingMask, list[float]]:
+    if sampling_logprobs_mode not in ("support", "selected"):
+        raise ValueError(f"Unsupported sampling logprobs mode: {sampling_logprobs_mode}")
+    n = len(output_token_ids)
+    if (
+        supports.get("version") != 1
+        or log_probs.get("version") != 1
+        or supports.get("num_rows") != n
+        or log_probs.get("num_rows") != n
+        or log_probs.get("mode") != sampling_logprobs_mode
+    ):
+        raise ValueError("Unsupported binary sampling mask/logprobs version, mode, or row count")
+
+    lengths_raw = supports.get("lengths_i32_le")
+    ids_raw = supports.get("ids_i32_le")
+    logps_raw = log_probs.get("logps_f32_le")
+    if not (isinstance(lengths_raw, bytes) and isinstance(ids_raw, bytes) and isinstance(logps_raw, bytes)):
+        raise ValueError("Binary sampling mask/logprobs arrays must be bytes")
+    if len(lengths_raw) != n * 4:
+        raise ValueError("Binary sampling mask lengths byte size mismatch")
+
+    lengths = np.frombuffer(lengths_raw, dtype="<i4")
+    if n == 0:
+        if len(ids_raw) != 0 or len(logps_raw) != 0:
+            raise ValueError("Binary sampling mask/logprobs must be empty when num_rows == 0")
+        return RolloutSamplingMask.from_mask_list([]), []
+
+    if np.any(lengths <= 0):
+        raise ValueError("sampling support must contain at least one token")
+    total_ids = int(lengths.sum(dtype=np.int64))
+    if len(ids_raw) != total_ids * 4:
+        raise ValueError("Binary sampling mask ids byte size mismatch")
+    expected_logps = total_ids if sampling_logprobs_mode == "support" else n
+    if len(logps_raw) != expected_logps * 4:
+        raise ValueError("Binary sampling logprobs byte size mismatch")
+
+    flat_ids = np.frombuffer(ids_raw, dtype="<i4")
+    flat_logps = np.frombuffer(logps_raw, dtype="<f4")
+    if np.any(flat_ids < 0) or np.isnan(flat_logps).any() or np.isposinf(flat_logps).any():
+        raise ValueError("Invalid binary sampling mask/logprobs values")
+
+    offsets = np.empty(n + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(lengths, out=offsets[1:])
+
+    row_indices = np.repeat(np.arange(n, dtype=np.int64), lengths)
+    target_ids = np.asarray(output_token_ids, dtype=np.int64)
+    matches = flat_ids.astype(np.int64) == target_ids[row_indices]
+    match_counts = np.bincount(row_indices[matches], minlength=n)
+    missing = np.flatnonzero(match_counts == 0)
+    if missing.size:
+        raise ValueError(f"sampled token {output_token_ids[int(missing[0])]} is absent from its sampling support")
+
+    if sampling_logprobs_mode == "support":
+        if np.any(match_counts != 1):
+            raise ValueError("Sampled token must occur exactly once in its sampling support")
+        selected = flat_logps[matches].astype(float).tolist()
+    else:
+        selected = flat_logps.astype(float).tolist()
+
+    sampling_mask = RolloutSamplingMask(
+        ids=torch.from_numpy(flat_ids.astype(np.int32, copy=True)),
+        offsets=torch.from_numpy(offsets),
+    )
+    return sampling_mask, selected
+
+
+def decode_sampling_metadata_chunk(
     output_token_ids: Sequence[int],
     meta_info: dict,
     *,
     aborted: bool = False,
     sampling_logprobs_mode: str = "selected",
-) -> list[float]:
-    """Append SGLang's realized support and return sampled-token log-probs."""
+) -> tuple[RolloutSamplingMask, list[float]]:
+    """Decode one segment's realized support mask and sampled-token log-probs without mutating Sample."""
     supports = meta_info.get("output_token_sampling_mask")
     log_probs = meta_info.get("output_token_sampling_logprobs")
     if supports is None or log_probs is None:
         finish_reason = meta_info.get("finish_reason") or {}
         if (aborted or finish_reason.get("type") == "abort") and not output_token_ids:
-            _append_sampling_mask(sample, RolloutSamplingMask.from_mask_list([]))
-            return []
+            return RolloutSamplingMask.from_mask_list([]), []
         raise ValueError(
             "SGLang response is missing output_token_sampling_mask or "
             "output_token_sampling_logprobs; use an SGLang build with the "
             "native return_sampling_mask primitive"
         )
+    if isinstance(supports, Mapping) and isinstance(log_probs, Mapping):
+        return _decode_binary_sampling_metadata(
+            output_token_ids, supports, log_probs, sampling_logprobs_mode
+        )
+    if isinstance(supports, Mapping) or isinstance(log_probs, Mapping):
+        raise ValueError("output_token_sampling_mask and output_token_sampling_logprobs must use matching formats")
     if len(log_probs) != len(output_token_ids):
         raise ValueError(f"sampling log-prob length {len(log_probs)} != output token length {len(output_token_ids)}")
 
@@ -129,14 +208,44 @@ def append_sampling_metadata(
         selected = [float(value) for value in log_probs]
     else:
         raise ValueError(f"Unsupported sampling logprobs mode: {sampling_logprobs_mode}")
+    return sampling_mask, selected
+
+
+def append_sampling_metadata(
+    sample: Sample,
+    output_token_ids: Sequence[int],
+    meta_info: dict,
+    *,
+    aborted: bool = False,
+    sampling_logprobs_mode: str = "selected",
+) -> list[float]:
+    """Append SGLang's realized support and return sampled-token log-probs."""
+    sampling_mask, selected = decode_sampling_metadata_chunk(
+        output_token_ids,
+        meta_info,
+        aborted=aborted,
+        sampling_logprobs_mode=sampling_logprobs_mode,
+    )
     _append_sampling_mask(sample, sampling_mask)
     return selected
 
 
+def forced_sampling_mask(token_ids: Sequence[int]) -> RolloutSamplingMask:
+    """Build singleton support CSR directly without allocating one Python list per forced token."""
+    n = len(token_ids)
+    if n == 0:
+        return RolloutSamplingMask(
+            ids=torch.empty(0, dtype=torch.int32),
+            offsets=torch.zeros(1, dtype=torch.long),
+        )
+    ids = torch.as_tensor(np.asarray(token_ids, dtype=np.int32), dtype=torch.int32)
+    offsets = torch.arange(n + 1, dtype=torch.long)
+    return RolloutSamplingMask(ids=ids, offsets=offsets)
+
+
 def append_forced_sampling_tokens(sample: Sample, token_ids: Sequence[int]) -> None:
     """Record singleton support for non-sampled tokens inserted by the environment."""
-    sampling_mask = RolloutSamplingMask.from_mask_list([[int(token_id)] for token_id in token_ids])
-    _append_sampling_mask(sample, sampling_mask)
+    _append_sampling_mask(sample, forced_sampling_mask(token_ids))
 
 
 def merge_sampling_masks(
@@ -152,7 +261,7 @@ def merge_sampling_masks(
             return None
         raise ValueError("cannot merge samples unless both turns carry a complete rollout sampling mask")
 
-    observation_mask = RolloutSamplingMask.from_mask_list([[int(token_id)] for token_id in observation_token_ids])
+    observation_mask = forced_sampling_mask(observation_token_ids)
     return RolloutSamplingMask.concatenate((first_mask, observation_mask, second_mask))
 
 

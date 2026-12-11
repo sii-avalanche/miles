@@ -6,6 +6,8 @@ the scheduler only accounts samples in flight.
 
 import asyncio
 import logging
+import math
+import os
 from argparse import Namespace
 
 from miles.utils.types import Sample
@@ -31,8 +33,12 @@ class GroupLevelSubmission:
 class SampleBackfillSubmission:
     """Each finished sample frees its own slot; a replacement group fits once ``group_size`` samples complete."""
 
-    def __init__(self, group_size: int):
+    def __init__(self, group_size: int, max_pending_groups_factor: float | None = None):
         self.group_size = group_size
+        if max_pending_groups_factor is None:
+            raw_factor = os.environ.get("MILES_MAX_PENDING_GROUPS_FACTOR", "1.75").strip()
+            max_pending_groups_factor = float(raw_factor) if raw_factor else 0.0
+        self.max_pending_groups_factor = max_pending_groups_factor
         self.samples_in_flight = 0
         self._sample_done = asyncio.Event()
 
@@ -46,6 +52,11 @@ class SampleBackfillSubmission:
             # a group returned without spawning its sample tasks, or a stub skipped the callback
             logger.warning(f"samples_in_flight={self.samples_in_flight} with no pending groups; resetting to 0")
             self.samples_in_flight = 0
+        if self.max_pending_groups_factor and self.max_pending_groups_factor > 0:
+            max_pending_groups = max(1, group_budget, math.ceil(group_budget * self.max_pending_groups_factor))
+            if pending_groups >= max_pending_groups:
+                self._sample_done.clear()
+                return False
         if self.samples_in_flight + self.group_size <= group_budget * self.group_size:
             return True
         self._sample_done.clear()

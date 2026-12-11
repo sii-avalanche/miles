@@ -1,7 +1,9 @@
 import asyncio
+from collections import OrderedDict
 import json
 import logging
 import sys
+import time
 
 import httpx
 import setproctitle
@@ -48,9 +50,26 @@ class MilesRouter:
         self.worker_failure_counts: dict[str, int] = {}
         # Quarantined workers excluded from routing pool
         self.dead_workers: set[str] = set()
+        # Sticky routing table: X-SMG-Routing-Key -> (worker URL, last_seen_monotonic)
+        self.routing_table: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self.max_routing_entries: int = 100_000
+        # Idle TTL for sticky entries so finished trajectories stop inflating worker_pinned_counts
+        self.session_ttl_secs: float = 600.0
+        # URL -> number of live (non-expired) sticky routing keys currently pinned to this worker
+        self.worker_pinned_counts: dict[str, int] = {}
+        self._rr_cursor: int = 0
+        self.total_requests: int = 0
+        self.requests_with_routing_key: int = 0
+        self.new_session_binds: int = 0
+        self.same_worker_hits: int = 0
+        self.rebind_count: int = 0
 
         self.client = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=config.max_connections),
+            limits=httpx.Limits(
+                max_connections=config.max_connections,
+                max_keepalive_connections=min(config.max_connections, 512),
+                keepalive_expiry=3.0,
+            ),
             timeout=httpx.Timeout(config.timeout),
         )
 
@@ -62,6 +81,7 @@ class MilesRouter:
         self.app.post("/add_worker")(self.add_worker)
         self.app.post("/remove_worker")(self.remove_worker)
         self.app.get("/list_workers")(self.list_workers)
+        self.app.get("/router_stats")(self.router_stats)
         # Catch-all route for proxying to SGLang - must be registered LAST
         self.app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])(self.proxy)
 
@@ -136,30 +156,52 @@ class MilesRouter:
         headers: dict | None = None,
     ) -> dict:
         """Core proxy logic. Returns dict with request_body, response_body, status_code, headers."""
-        worker_url = self._use_url()
-        url = f"{worker_url}/{path}"
-
         if body is None:
             body = await request.body()
         if headers is None:
             headers = dict(request.headers)
+        routing_key = self._extract_routing_key(headers)
+        worker_url = self._use_url(routing_key=routing_key)
+        url = f"{worker_url}/{path}"
+
         if body is not None:
             headers = {k: v for k, v in headers.items() if k.lower() not in ("content-length", "transfer-encoding")}
 
+        retryable_errors = (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError, httpx.WriteError)
+        max_attempts = 3
+        last_exc: Exception | None = None
         try:
-            response = await self.client.request(request.method, url, content=body, headers=headers)
-            content = await response.aread()
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    response = await self.client.request(request.method, url, content=body, headers=headers)
+                    content = await response.aread()
+                    return {
+                        "request_body": body,
+                        "response_body": content,
+                        "status_code": response.status_code,
+                        "headers": dict(response.headers),
+                    }
+                except retryable_errors as exc:
+                    last_exc = exc
+                    logger.warning(
+                        f"[miles-router] Transient {type(exc).__name__} on {request.method} {url} "
+                        f"(attempt {attempt}/{max_attempts}): {exc}"
+                    )
+                    if attempt < max_attempts:
+                        await asyncio.sleep(0.2 * attempt)
             return {
                 "request_body": body,
-                "response_body": content,
-                "status_code": response.status_code,
-                "headers": dict(response.headers),
+                "response_body": json.dumps(
+                    {"error": f"Upstream transport error: {type(last_exc).__name__}: {last_exc}"}
+                ).encode(),
+                "status_code": 502,
+                "headers": {"content-type": "application/json"},
             }
         finally:
             self._finish_url(worker_url)
 
     def build_proxy_response(self, result: dict) -> Response:
-        """Build HTTP response from proxy result."""
+        """Build HTTP response from proxy result with zero-copy raw bytes passthrough."""
         content = result["response_body"]
         status_code = result["status_code"]
         headers = result["headers"]
@@ -169,11 +211,7 @@ class MilesRouter:
             if k.lower() not in ("content-length", "transfer-encoding", "server", "date")
         }
         content_type = headers.get("content-type", "")
-        try:
-            data = json.loads(content)
-            return JSONResponse(content=data, status_code=status_code, headers=headers)
-        except Exception:
-            return Response(content=content, status_code=status_code, headers=headers, media_type=content_type)
+        return Response(content=content, status_code=status_code, headers=headers, media_type=content_type or None)
 
     async def add_worker(self, request: Request):
         """Add a new worker to the router.
@@ -192,6 +230,8 @@ class MilesRouter:
         if worker_url not in self.worker_request_counts:
             self.worker_request_counts[worker_url] = 0
             self.worker_failure_counts[worker_url] = 0
+            # Initialize to current minimum pinned count so a late-joining/recovered worker doesn't absorb a burst
+            self.worker_pinned_counts[worker_url] = min(self.worker_pinned_counts.values(), default=0)
             self.dead_workers.discard(worker_url)
             if self.verbose:
                 print(f"[miles-router] Added new worker: {worker_url}")
@@ -208,6 +248,7 @@ class MilesRouter:
 
         self.worker_request_counts.pop(worker_url, None)
         self.worker_failure_counts.pop(worker_url, None)
+        self.worker_pinned_counts.pop(worker_url, None)
         self.dead_workers.discard(worker_url)
         logger.info(f"[miles-router] Removed worker: {worker_url}")
 
@@ -225,19 +266,99 @@ class MilesRouter:
         """List all registered workers"""
         return {"urls": list(self.worker_request_counts.keys())}
 
-    def _use_url(self):
-        """Select worker URL with minimal active requests."""
+    async def router_stats(self, request: Request):
+        """Return sticky-routing and worker health statistics for RL monitoring."""
+        self._evict_expired_sessions(time.monotonic())
+        subsequent = self.same_worker_hits + self.rebind_count
+        if subsequent > 0:
+            same_worker_rate: float | None = self.same_worker_hits / subsequent
+        elif self.new_session_binds > 0:
+            same_worker_rate = 1.0
+        else:
+            same_worker_rate = None
+        return {
+            "total_requests": self.total_requests,
+            "requests_with_routing_key": self.requests_with_routing_key,
+            "new_session_binds": self.new_session_binds,
+            "subsequent_turn_requests": subsequent,
+            "same_worker_hits": self.same_worker_hits,
+            "rebind_count": self.rebind_count,
+            "same_worker_rate": same_worker_rate,
+            "active_sessions": len(self.routing_table),
+            "healthy_workers": max(0, len(self.worker_request_counts) - len(self.dead_workers)),
+            "total_workers": len(self.worker_request_counts),
+            "dead_workers": len(self.dead_workers),
+            "in_flight_requests": sum(self.worker_request_counts.values()),
+        }
+
+    @staticmethod
+    def _extract_routing_key(headers: dict[str, str] | None) -> str | None:
+        if not headers:
+            return None
+        for k, v in headers.items():
+            if k.lower() == "x-smg-routing-key" and v:
+                return v.strip()
+        return None
+
+    def _evict_expired_sessions(self, now: float) -> None:
+        """Pop idle sticky entries older than session_ttl_secs in O(1) amortized from OrderedDict head."""
+        cutoff = now - self.session_ttl_secs
+        while self.routing_table:
+            _, (oldest_url, oldest_ts) = next(iter(self.routing_table.items()))
+            if oldest_ts >= cutoff:
+                break
+            self.routing_table.popitem(last=False)
+            if oldest_url in self.worker_pinned_counts:
+                self.worker_pinned_counts[oldest_url] = max(0, self.worker_pinned_counts[oldest_url] - 1)
+
+    def _use_url(self, routing_key: str | None = None):
+        """Select worker URL with sticky X-SMG-Routing-Key affinity and live-load-first balanced assignment."""
+        now = time.monotonic()
+        self.total_requests += 1
+        rebound = False
+        if routing_key:
+            self.requests_with_routing_key += 1
+            entry = self.routing_table.get(routing_key)
+            if entry is not None:
+                cached_url, _ = entry
+                if cached_url in self.worker_request_counts and cached_url not in self.dead_workers:
+                    self.same_worker_hits += 1
+                    self.routing_table[routing_key] = (cached_url, now)
+                    self.routing_table.move_to_end(routing_key)
+                    self.worker_request_counts[cached_url] += 1
+                    return cached_url
+                rebound = True
+                self.rebind_count += 1
+                self.routing_table.pop(routing_key, None)
+                if cached_url in self.worker_pinned_counts:
+                    self.worker_pinned_counts[cached_url] = max(0, self.worker_pinned_counts[cached_url] - 1)
+            self._evict_expired_sessions(now)
 
         if not self.dead_workers:
-            # Healthy path: select from all workers
-            url = min(self.worker_request_counts, key=self.worker_request_counts.get)
+            candidates = list(self.worker_request_counts.keys())
         else:
-            # Degraded path: select from workers not in dead_workers
-            valid_workers = (w for w in self.worker_request_counts if w not in self.dead_workers)
-            try:
-                url = min(valid_workers, key=self.worker_request_counts.get)
-            except ValueError:
-                raise RuntimeError("No healthy workers available in the pool") from None
+            candidates = [w for w in self.worker_request_counts if w not in self.dead_workers]
+        if not candidates:
+            raise RuntimeError("No healthy workers available in the pool")
+
+        # Rotate candidate order so tie-breaking spreads uniformly across all workers instead of piling on worker 0
+        start = self._rr_cursor % len(candidates)
+        rotated = candidates[start:] + candidates[:start]
+        self._rr_cursor = (start + 1) % len(candidates)
+
+        if routing_key:
+            if not rebound:
+                self.new_session_binds += 1
+            # Live-load first (current in-flight requests), then non-expired live sessions, then RR tie-break
+            url = min(rotated, key=lambda w: (self.worker_request_counts[w], self.worker_pinned_counts.get(w, 0)))
+            self.routing_table[routing_key] = (url, now)
+            self.worker_pinned_counts[url] = self.worker_pinned_counts.get(url, 0) + 1
+            while len(self.routing_table) > self.max_routing_entries:
+                _, (evicted_url, _) = self.routing_table.popitem(last=False)
+                if evicted_url in self.worker_pinned_counts:
+                    self.worker_pinned_counts[evicted_url] = max(0, self.worker_pinned_counts[evicted_url] - 1)
+        else:
+            url = min(rotated, key=self.worker_request_counts.get)
 
         self.worker_request_counts[url] += 1
         return url

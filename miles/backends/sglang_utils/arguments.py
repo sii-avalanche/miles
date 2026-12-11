@@ -192,10 +192,13 @@ def validate_args(args):
         args.sglang_enable_prefill_only_deterministic_inference = True
         args.sglang_enable_deterministic_inference = True
 
+    sglang_enable_dp_attention = getattr(args, "sglang_enable_dp_attention", False) or (
+        (getattr(args, "sglang_attn_dp_size", None) or 1) > 1
+    )
     if args.sglang_dp_size > 1:
-        assert args.sglang_enable_dp_attention
+        assert sglang_enable_dp_attention
 
-    if args.sglang_enable_dp_attention:
+    if sglang_enable_dp_attention:
         args.router_dp_aware = True
 
     if args.sglang_router_policy is None and args.use_session_server:

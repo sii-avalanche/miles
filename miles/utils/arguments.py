@@ -20,6 +20,7 @@ from miles.backends.sglang_utils.arguments import validate_args as sglang_valida
 from miles.dashboard.args import add_dashboard_arguments, validate_dashboard_args
 from miles.ray.specs.train import compute_trainer_ids, external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
+from miles.utils.argparse_utils import inplace_modify_args
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType
 from miles.utils.env_report.launcher_report import LAUNCHER_REPORT_ENV_VAR
@@ -41,6 +42,8 @@ from miles.utils.object_store_config import (
 )
 from miles.utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_args
 from miles.utils.run_uuid import RUN_UUID_LENGTH, generate_run_uuid, validate_run_uuid
+from miles.backends.training_utils.loss.hub.turn_credit import validate_turn_credit_args
+from miles.ray.rollout.gar import validate_gar_args
 from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
 from miles.utils.workers.argv_utils import with_relax_parser_required_args, with_suppressed_parser_help
@@ -966,6 +969,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--async-data-buffer-cache-dir",
+                type=str,
+                default=None,
+                help=(
+                    "Optional directory to incrementally persist accepted finished groups as "
+                    "atomic per-group .pt files in fully async mode, and automatically reload "
+                    "unconsumed groups on restart."
+                ),
+            )
+            parser.add_argument(
                 "--async-unused-samples-handler",
                 type=str,
                 choices=["retry", "drop"],
@@ -1119,6 +1132,15 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--update-weight-sync-retries",
+                type=int,
+                default=0,
+                help=(
+                    "Full sync retries after lost HTTP replies on completed NCCL transfers; "
+                    "non-colocated base-model broadcast with PP=1 only."
+                ),
+            )
+            parser.add_argument(
                 "--update-weight-transfer-mode",
                 choices=["broadcast", "broadcast_packed", "p2p", "disk-delta"],
                 default="broadcast",
@@ -1132,6 +1154,15 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "'disk-delta' diffs each sync against a CPU snapshot of the previous one and publishes "
                     "only the changed bytes to --update-weight-disk-dir; each engine's /pull_weights applies "
                     "them into a host-local checkpoint that the engine reloads from."
+                ),
+            )
+            parser.add_argument(
+                "--update-weight-gather-pp",
+                action="store_true",
+                default=False,
+                help=(
+                    "Gather weights across pipeline-parallel ranks before broadcasting to rollout engines, "
+                    "so only a single NCCL group (miles-pp_0) is created instead of PP separate groups."
                 ),
             )
             parser.add_argument(
@@ -1751,7 +1782,15 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             parser.add_argument("--score-centering-tis-clip", type=float, default=2.0)
             parser.add_argument("--score-centering-mis-low", type=float, default=0.5)
             parser.add_argument("--score-centering-mis-high", type=float, default=5.0)
-            parser.add_argument("--score-centering-state-kl-mask-threshold", type=float, default=None)
+            parser.add_argument(
+                "--score-centering-state-kl-mask-threshold",
+                type=float,
+                default=None,
+                help=(
+                    "Optional state-level KL(mu(.|s_t) || pi(.|s_t)) threshold for score centering. "
+                    "When set, tokens whose prefix-level distribution KL exceeds this threshold are masked out."
+                ),
+            )
             parser.add_argument(
                 "--kl-loss-type",
                 type=str,
@@ -1823,6 +1862,74 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 action="store_false",
                 dest="rewards_normalization",
                 help="Disable rewards normalization",
+            )
+            parser.add_argument(
+                "--turn-reward-mode",
+                type=str,
+                default="multiplicative",
+                choices=["multiplicative", "additive", "additive_no_zero_pos"],
+                help="How turn_advantage_weights combine with outcome advantages.",
+            )
+            parser.add_argument(
+                "--turn-reward-center",
+                action="store_true",
+                default=False,
+                help="Zero-mean center turn_advantage_weights over active generated tokens per trajectory.",
+            )
+            parser.add_argument(
+                "--turn-reward-length-norm",
+                type=str,
+                default="none",
+                choices=["none", "sqrt", "inv"],
+                help="Down-weight long scored turns/spans above --turn-reward-length-ref tokens.",
+            )
+            parser.add_argument(
+                "--turn-reward-length-ref",
+                type=float,
+                default=256.0,
+                help="Reference turn/span token length for --turn-reward-length-norm.",
+            )
+            parser.add_argument(
+                "--turn-reward-l1-cap",
+                type=float,
+                default=None,
+                help="Cap mean absolute turn credit per active generated token within each trajectory.",
+            )
+            parser.add_argument(
+                "--turn-reward-anneal-start-step",
+                type=int,
+                default=0,
+                help="Rollout step at which linear turn-reward annealing begins.",
+            )
+            parser.add_argument(
+                "--turn-reward-anneal-end-step",
+                type=int,
+                default=None,
+                help="Rollout step at which linear turn-reward annealing reaches 0.0.",
+            )
+            parser.add_argument(
+                "--use-gar-redistribution",
+                action="store_true",
+                default=False,
+                help="Enable sum-preserving Groupwise Advantage Redistribution (GAR) over passing rollouts.",
+            )
+            parser.add_argument(
+                "--gar-factor-min",
+                type=float,
+                default=0.25,
+                help="Lower clamp for per-rollout GAR quality factors.",
+            )
+            parser.add_argument(
+                "--gar-factor-max",
+                type=float,
+                default=2.0,
+                help="Upper clamp for per-rollout GAR quality factors.",
+            )
+            parser.add_argument(
+                "--gar-max-scale-lambda",
+                type=float,
+                default=None,
+                help="Optional upper bound on GAR positive scaling factor lambda, recentering the group when capped.",
             )
             parser.add_argument(
                 "--use-rollout-entropy",
@@ -2223,10 +2330,73 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--save-debug-rollout-data-max-rollout-id",
+                type=int,
+                default=None,
+                help=(
+                    "If set, only write heavy debug `.pt` dumps (rollout_data, partial_groups, "
+                    "and train_data) when `rollout_id <= save_debug_rollout_data_max_rollout_id` "
+                    "(e.g. `0` saves only the first step and skips subsequent steps to save I/O and disk). "
+                    "Lightweight dashboard columns and trajectory JSONL are still written."
+                ),
+            )
+            parser.add_argument(
+                "--defect-group-abort-threshold",
+                type=int,
+                default=3,
+                help=(
+                    "Abort/drop an entire rollout group when at least this many rollouts in the group "
+                    "are tagged with `--defect-group-abort-tag` (default: 3; <=0 disables)."
+                ),
+            )
+            parser.add_argument(
                 "--skip-weight-checksum",
                 action="store_true",
                 default=False,
                 help="Skip post-sync inference engine weight checksum audit RPCs.",
+            )
+            parser.add_argument(
+                "--defect-group-abort-tag",
+                type=str,
+                default="verifier:env_or_grader_defect",
+                help="Audit tag indicating a task/environment/grader defect for group-level abort.",
+            )
+            parser.add_argument(
+                "--rollout-temperature-schedule",
+                type=str,
+                default="none",
+                choices=["none", "linear", "cosine"],
+                help="Optional Kimi K2-style rollout temperature decay schedule (default: none).",
+            )
+            parser.add_argument(
+                "--rollout-temperature-end",
+                type=float,
+                default=None,
+                help="Target final rollout temperature at decay end step.",
+            )
+            parser.add_argument(
+                "--rollout-temperature-decay-start-step",
+                type=int,
+                default=0,
+                help="Rollout step to begin temperature decay (inclusive).",
+            )
+            parser.add_argument(
+                "--rollout-temperature-decay-end-step",
+                type=int,
+                default=None,
+                help="Rollout step to finish temperature decay (defaults to num_rollout).",
+            )
+            parser.add_argument(
+                "--rollout-temperature-min-entropy",
+                type=float,
+                default=None,
+                help="Optional token entropy floor; if observed entropy falls below this, nudge temperature up.",
+            )
+            parser.add_argument(
+                "--rollout-temperature-entropy-boost",
+                type=float,
+                default=0.05,
+                help="Temperature nudge increment when observed entropy is below rollout_temperature_min_entropy.",
             )
             parser.add_argument(
                 "--save-debug-trajectory-data",
@@ -2998,7 +3168,11 @@ def parse_args(add_custom_arguments=None, entry="train", preprocess_args=None):
     miles_validate_args(args)
 
     if backend == "megatron":
-        megatron_validate_args(args)
+        # A rollout-only client of external engines creates no local model. Keep
+        # its model configuration, but do not probe local CUDA for GroupedGEMM.
+        overrides = {"moe_grouped_gemm": False} if args.debug_rollout_only and args.rollout_external else {}
+        with inplace_modify_args(args, overrides):
+            megatron_validate_args(args)
 
         # always use varlen
         args.variable_seq_lengths = True
@@ -3382,6 +3556,16 @@ def miles_validate_args(args):
         if args.custom_convert_samples_to_train_data_path:
             raise ValueError("--loss-mask-max-response-len requires the built-in training data converter")
 
+    retries = getattr(args, "update_weight_sync_retries", 0)
+    if retries < 0:
+        raise ValueError("update_weight_sync_retries must be nonnegative")
+    if retries and (
+        args.update_weight_transfer_mode not in ("broadcast", "broadcast_packed")
+        or args.colocate
+        or getattr(args, "pipeline_model_parallel_size", 1) != 1
+        or getattr(args, "lora_rank", 0) > 0
+    ):
+        raise ValueError("Weight sync retries require non-colocated base-model broadcast with PP=1")
     mode = args.update_weight_transfer_mode
     if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta"):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
@@ -3684,9 +3868,11 @@ def miles_validate_args(args):
         args.eval_reward_key = args.reward_key
 
     if args.dump_details is not None:
-        args.save_debug_rollout_data = f"{args.dump_details}/rollout_data/{{rollout_id}}.pt"
-        args.save_debug_train_data = f"{args.dump_details}/train_data/{{rollout_id}}_{{rank}}.pt"
-        args.save_debug_trajectory_data = f"{args.dump_details}/trajectory/{{rollout_id}}.jsonl"
+        skip_debug_dumps = os.environ.get("MILES_SKIP_DEBUG_DUMPS", "").lower() in ("1", "true", "yes")
+        if not skip_debug_dumps:
+            args.save_debug_rollout_data = f"{args.dump_details}/rollout_data/{{rollout_id}}.pt"
+            args.save_debug_train_data = f"{args.dump_details}/train_data/{{rollout_id}}_{{rank}}.pt"
+            args.save_debug_trajectory_data = f"{args.dump_details}/trajectory/{{rollout_id}}.jsonl"
         args.save_debug_event_data = f"{args.dump_details}/{EVENTS_DIRNAME}"
 
     if args.save_debug_event_data is None and args.save is not None:
@@ -4123,6 +4309,8 @@ def miles_validate_args(args):
         validate_skip_actor_forward_only(args)
 
     validate_score_centering_args(args)
+    validate_turn_credit_args(args)
+    validate_gar_args(args)
 
     _maybe_apply_dumper_overrides(args)
 
@@ -4276,7 +4464,9 @@ def hf_validate_args(args, hf_config):
         hf_config = hf_config.text_config
 
     if hasattr(hf_config, "rope_parameters") and isinstance(hf_config.rope_parameters, dict):
-        if "rope_theta" in hf_config.rope_parameters:
+        if isinstance(hf_config.rope_parameters.get("main"), dict) and "rope_theta" in hf_config.rope_parameters["main"]:
+            hf_config.rope_theta = hf_config.rope_parameters["main"]["rope_theta"]
+        elif "rope_theta" in hf_config.rope_parameters:
             hf_config.rope_theta = hf_config.rope_parameters["rope_theta"]
         else:
             # Gemma-4 nests rope_theta per attention type; take the first.
@@ -4286,7 +4476,11 @@ def hf_validate_args(args, hf_config):
                     break
 
     model_name = (args.model_name or "").lower().replace("-", "").replace("_", "")
-    if (hf_config.model_type == "deepseek_v4" or "deepseekv4" in model_name) and args.context_parallel_size > 1:
+    if (
+        hf_config.model_type in ("deepseek_v4", "dmodel_deepseek_v4_flash") or "deepseekv4" in model_name
+    ) and args.context_parallel_size > 1:
+        if getattr(args, "dsv4_impl", None) in ("megatron", "miles") and not args.allgather_cp:
+            args.allgather_cp = True
         assert args.allgather_cp, "zigzag CP is not supported for DeepSeek V4."
 
     for hf_config_name, megatron_config_name, compare_fn in [
