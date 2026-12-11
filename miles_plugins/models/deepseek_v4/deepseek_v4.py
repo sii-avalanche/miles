@@ -24,7 +24,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 
-from miles_plugins.models.deepseek_v4.ops.compressor import DeepSeekV4Compressor
+from miles_plugins.models.deepseek_v4.hyper_connection import replace_with_identity_hyper_connection
 from miles_plugins.models.deepseek_v4.ops.cp_utils import (
     all_gather_cp,
     get_compress_topk_idxs_cp,
@@ -32,8 +32,6 @@ from miles_plugins.models.deepseek_v4.ops.cp_utils import (
     get_q_positions_for_cp,
     get_window_topk_idxs_cp,
 )
-from miles_plugins.models.deepseek_v4.ops.kernel.tilelang_sparse_mla import sparse_attn_tilelang
-from miles_plugins.models.deepseek_v4.ops.qat import fp8_simulate_qat
 from miles_plugins.models.deepseek_v4.ops.rope import apply_rotary_emb, wrapped_precompute_freqs_cis
 from miles_plugins.models.deepseek_v4.ops.thd_utils import (
     CompressorInputCompact,
@@ -48,7 +46,6 @@ from miles_plugins.models.deepseek_v4.ops.thd_utils import (
     get_window_topk_idxs_thd,
     to_rank_major_rows,
 )
-from miles_plugins.models.deepseek_v4.ops.v4_indexer import V4Indexer
 
 
 def _enable_deepseek_v4_tf32():
@@ -182,6 +179,8 @@ class DeepSeekV4Attention(MegatronModule):
         self.sequence_parallel = config.sequence_parallel
 
         if self.compress_ratio:
+            from miles_plugins.models.deepseek_v4.ops.compressor import DeepSeekV4Compressor
+
             self.core_attention.compressor = DeepSeekV4Compressor(
                 config=config,
                 head_dim=self.head_dim,
@@ -193,6 +192,8 @@ class DeepSeekV4Attention(MegatronModule):
                 indexer_impl = os.environ.get("V4_INDEXER_IMPL", "tilelang")
                 topk_backend = config.miles_dsa_topk_backend
                 if indexer_impl == "tilelang":
+                    from miles_plugins.models.deepseek_v4.ops.v4_indexer import V4Indexer
+
                     self.core_attention.indexer = V4Indexer(
                         config=config, pg_collection=pg_collection, layer_id=layer_id
                     )
@@ -292,6 +293,8 @@ class DeepSeekV4Attention(MegatronModule):
         kv_vanilla = kv_vanilla.clone()
         apply_rotary_emb(kv_vanilla[..., -rd:], freqs_cis)
         if self.use_fp8_qat:
+            from miles_plugins.models.deepseek_v4.ops.qat import fp8_simulate_qat
+
             kv_vanilla = kv_vanilla.clone()
             kv_vanilla[..., : self.nope_head_dim] = fp8_simulate_qat(kv_vanilla[..., : self.nope_head_dim], 64)
 
@@ -348,7 +351,7 @@ class DeepSeekV4Attention(MegatronModule):
                 if self.sequence_parallel:
                     x_sbd = scatter_to_sequence_parallel_region(x_sbd, group=self.tp_group)
                     qr_sbd = scatter_to_sequence_parallel_region(qr_sbd, group=self.tp_group)
-                if isinstance(self.core_attention.indexer, V4Indexer):
+                if not isinstance(self.core_attention.indexer, DSAIndexer):
                     compress_topk_idxs = self.core_attention.indexer(x_sbd, qr_sbd, thd_layout=thd_layout)
                 else:
                     assert thd_layout is None, "DSAIndexer is BSHD-only; THD needs V4_INDEXER_IMPL=tilelang."
@@ -409,6 +412,8 @@ class DeepSeekV4Attention(MegatronModule):
 
         kv = copy_to_tensor_model_parallel_region(kv, group=self.tp_group, all_reduce_grad_fp32=True)
 
+        from miles_plugins.models.deepseek_v4.ops.kernel.tilelang_sparse_mla import sparse_attn_tilelang
+
         o = sparse_attn_tilelang(q, kv, self.core_attention.attn_sink, topk_idxs, self.softmax_scale)
 
         apply_rotary_emb(o[..., -rd:], freqs_cis, inverse=True)
@@ -443,24 +448,35 @@ def _dsv4_attention_module_spec(config, backend=None):
     )
 
 
+def _is_identity_hc(args) -> bool:
+    if getattr(args, "hc_residual_mode", None) == "identity":
+        return True
+    hf_config = getattr(args, "hf_config", None)
+    return getattr(hf_config, "hc_residual_mode", None) == "identity"
+
+
 def get_dsv4_spec(args, config, vp_stage):
     """Build the DeepSeek-V4 layer spec for the implementation --dsv4-impl selects.
 
     Usage: --spec miles_plugins.models.deepseek_v4.deepseek_v4 get_dsv4_spec
     """
     if args.dsv4_impl == "megatron":
-        return get_transformer_block_with_experimental_attention_variant_spec(config, vp_stage=vp_stage)
+        block_spec = get_transformer_block_with_experimental_attention_variant_spec(config, vp_stage=vp_stage)
+    else:
+        config.miles_dsa_topk_backend = args.miles_dsa_topk_backend
+        _orig_get_spec = _eav_specs.get_experimental_attention_variant_module_spec
 
-    config.miles_dsa_topk_backend = args.miles_dsa_topk_backend
-    _orig_get_spec = _eav_specs.get_experimental_attention_variant_module_spec
+        def _patched_get_spec(config, backend=None):
+            if config.experimental_attention_variant == "dsv4":
+                return _dsv4_attention_module_spec(config, backend)
+            return _orig_get_spec(config, backend)
 
-    def _patched_get_spec(config, backend=None):
-        if config.experimental_attention_variant == "dsv4":
-            return _dsv4_attention_module_spec(config, backend)
-        return _orig_get_spec(config, backend)
+        _eav_specs.get_experimental_attention_variant_module_spec = _patched_get_spec
+        try:
+            block_spec = get_transformer_block_with_experimental_attention_variant_spec(config, vp_stage=vp_stage)
+        finally:
+            _eav_specs.get_experimental_attention_variant_module_spec = _orig_get_spec
 
-    _eav_specs.get_experimental_attention_variant_module_spec = _patched_get_spec
-    try:
-        return get_transformer_block_with_experimental_attention_variant_spec(config, vp_stage=vp_stage)
-    finally:
-        _eav_specs.get_experimental_attention_variant_module_spec = _orig_get_spec
+    if _is_identity_hc(args):
+        replace_with_identity_hyper_connection(block_spec)
+    return block_spec

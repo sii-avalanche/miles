@@ -202,11 +202,14 @@ def register_cpu_memory(params_dict: dict, transfer_engine) -> dict:
 
 
 def create_transfer_engine():
+    import os
     from mooncake.engine import TransferEngine
 
     transfer_engine = TransferEngine()
     local_ip = ray._private.services.get_node_ip_address()
-    transfer_engine.initialize(local_ip, "P2PHANDSHAKE", "rdma", "")
+    protocol = os.environ.get("MOONCAKE_PROTOCOL", "rdma")
+    device_name = os.environ.get("MOONCAKE_DEVICE", "")
+    transfer_engine.initialize(local_ip, "P2PHANDSHAKE", protocol, device_name)
     return transfer_engine
 
 

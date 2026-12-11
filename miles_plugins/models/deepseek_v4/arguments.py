@@ -36,7 +36,36 @@ def add_dsv4_arguments(parser: ArgumentParser) -> ArgumentParser:
             "interchangeable."
         ),
     )
+    group.add_argument(
+        "--hc-residual-mode",
+        "--hyper-connection-residual-mode",
+        dest="hc_residual_mode",
+        type=str,
+        choices=["manifold", "identity"],
+        default=None,
+        help=(
+            "Hyper-connection residual mode: 'manifold' (Sinkhorn mHC with 3 alphas) or 'identity' "
+            "(N266 iHC with 2 alphas and identity stream residual). Auto-detected from hf_checkpoint "
+            "config.json when omitted."
+        ),
+    )
     return parser
+
+
+def _resolve_hc_residual_mode(args: Namespace) -> str:
+    mode = getattr(args, "hc_residual_mode", None)
+    if mode is not None:
+        return mode
+    hf_ckpt = getattr(args, "hf_checkpoint", None)
+    if hf_ckpt:
+        import json
+        import os
+
+        cfg_path = os.path.join(hf_ckpt, "config.json")
+        if os.path.isfile(cfg_path):
+            with open(cfg_path) as f:
+                return json.load(f).get("hc_residual_mode", "manifold")
+    return "manifold"
 
 
 def normalize_dsv4_args(args: Namespace) -> None:
@@ -48,7 +77,16 @@ def normalize_dsv4_args(args: Namespace) -> None:
     _validate_impl(args)
     # Both implementations take their hyper-connections from Megatron's own module.
     args.enable_hyper_connections = True
+    args.hc_residual_mode = _resolve_hc_residual_mode(args)
     args.experimental_attention_variant = "dsv4_hybrid" if args.dsv4_impl == "megatron" else "dsv4"
+    if getattr(args, "dsa_indexer_loss_coeff", None) is None:
+        args.dsa_indexer_loss_coeff = 0.0
+    if getattr(args, "context_parallel_size", 1) > 1:
+        args.allgather_cp = True
+        if args.dsv4_impl == "megatron":
+            if getattr(args, "qkv_format", "thd") != "thd":
+                raise ValueError("--dsv4-impl megatron with context_parallel_size > 1 requires --qkv-format thd.")
+            args.cp_partition_mode = "contiguous"
 
 
 def _validate_impl(args: Namespace) -> None:

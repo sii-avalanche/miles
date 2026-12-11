@@ -17,12 +17,25 @@ from miles.backends.megatron_utils.misc_utils import strip_param_name_prefix
 from miles.backends.training_utils.parallel import get_parallel_state
 
 
+def _ensure_fsdp_distributed_params(model: Sequence[torch.nn.Module]) -> None:
+    """Ensure Megatron-FSDP modules expose their live sharded DTensor parameters."""
+    for model_module in model:
+        cur = model_module
+        while cur is not None:
+            if hasattr(cur, "is_param_fsdp_distributed") and hasattr(cur, "synchronize_param_gather"):
+                if not cur.is_param_fsdp_distributed:
+                    cur.synchronize_param_gather()
+                break
+            cur = getattr(cur, "module", None)
+
+
 def named_params_and_buffers(
     args: Namespace,
     model: Sequence[torch.nn.Module],
     convert_to_global_name: bool = True,
     translate_gpu_to_cpu: bool = False,
 ) -> Iterator[tuple[str, torch.Tensor]]:
+    _ensure_fsdp_distributed_params(model)
     if convert_to_global_name:
         ans = _named_params_and_buffers_global(args, model)
     else:
@@ -84,9 +97,9 @@ def _named_params_and_buffers_global(
         for name, param in model_module.named_parameters():
             if getattr(param, "_is_witness_param", False):
                 continue
-            # for model without ddp wrap
-            if not name.startswith("module.module."):
-                name = "module." + name
+            # Normalize bare GPTModel, Float16Module, DDP, and 3-level Megatron-FSDP wrappers
+            # to the canonical "module.module.<fqn>" prefix expected by raw converters.
+            name = "module.module." + strip_param_name_prefix(name)
 
             decoder_layers_pattern = r"module\.module\.(?:language_model\.)?decoder\.layers\.(\d+)\.(.+)"
             match = re.match(decoder_layers_pattern, name)
@@ -132,9 +145,7 @@ def _named_params_and_buffers_global(
             # TODO shall we handle (almost) all buffers like Megatron Bridge
             if "expert_bias" not in name:
                 continue
-            # for model without ddp wrap
-            if not name.startswith("module.module."):
-                name = "module." + name
+            name = "module.module." + strip_param_name_prefix(name)
 
             decoder_layers_pattern = r"module\.module\.(?:language_model\.)?decoder\.layers\.(\d+)\.(.+)"
             match = re.match(decoder_layers_pattern, name)

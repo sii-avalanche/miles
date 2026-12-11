@@ -46,6 +46,14 @@ _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
         auto_model_classes=(),
         override_hf_native=True,
     ),
+    _HFConfigAlias(
+        model_type="dmodel_deepseek_v4_flash",
+        base_module="transformers.models.deepseek_v3.configuration_deepseek_v3",
+        base_class="DeepseekV3Config",
+        compat_class_name="DModelDeepseekV4FlashConfig",
+        auto_model_classes=(),
+        override_hf_native=True,
+    ),
     # Qwen3.8-Flash-Next: the composite config resolves text_config by its nested
     # model_type, so both levels need an alias; extra fields survive as attributes
     _HFConfigAlias(

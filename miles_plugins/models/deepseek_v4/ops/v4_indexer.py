@@ -78,7 +78,9 @@ class V4Indexer(MegatronModule):
         # RL rollout-routing-replay (R3) seam for the sparse-attention indexer topk: lets the miles
         # indexer_replay_manager record (on rollout) / replay (on train forward) the top-k KV picks,
         # mirroring the MoE routing-replay seam. No-op unless the manager is enabled.
-        indexer_replay_manager.register_to_module(self, "indexer_replay", stream_idx=layer_id)
+        ratios = getattr(config, "csa_compress_ratios", None)
+        stream_idx = sum(1 for r in ratios[:layer_id] if r == self.compress_ratio) if ratios else layer_id
+        indexer_replay_manager.register_to_module(self, "indexer_replay", stream_idx=stream_idx)
 
     def forward(
         self,
@@ -231,6 +233,11 @@ def indexer_topk(q, k, weights, positions, thd_layout, *, compress_ratio, index_
     topk_count = min(index_topk, n_kv)
     # flattened to [n_tokens, n_kv], the record/replay convention shared with the MoE seam
     topk_indices = topk_fn(index_scores.reshape(bsz * rows, n_kv), topk_count)
+    if indexer_replay_manager.enabled:
+        # Canonicalize order (valid indices ascending, -1 padding last) so attention is insensitive to top-k ordering.
+        sentinel = torch.iinfo(topk_indices.dtype).max
+        sort_key = torch.where(topk_indices == -1, sentinel, topk_indices)
+        topk_indices = topk_indices.gather(-1, sort_key.argsort(dim=-1))
     return topk_indices.reshape(bsz, rows, topk_count)
 
 

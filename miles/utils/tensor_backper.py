@@ -5,8 +5,41 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import torch
+from torch.distributed._tensor import DTensor
 
 _SourceGetter = Callable[[], Iterable[tuple[str, torch.Tensor]]]
+
+
+def _copy_param_to_cpu_backup(param: torch.Tensor, existing: torch.Tensor | None) -> torch.Tensor:
+    """Copy a parameter (plain Tensor or Megatron-FSDP DTensor) into a pinned CPU backup."""
+    if isinstance(param, DTensor):
+        local = param._local_tensor.detach()
+        if existing is None:
+            local_cpu = torch.empty_like(
+                local, device=torch.device("cpu"), pin_memory=torch.cuda.is_available()
+            )
+            existing = DTensor.from_local(
+                local_cpu,
+                device_mesh=param.device_mesh,
+                placements=param.placements,
+                shape=param.shape,
+                stride=param.stride(),
+            )
+        existing._local_tensor.copy_(local, non_blocking=True)
+        return existing
+    if existing is None:
+        existing = torch.empty_like(
+            param, device=torch.device("cpu"), pin_memory=torch.cuda.is_available()
+        )
+    existing.copy_(param.detach(), non_blocking=True)
+    return existing
+
+
+def _restore_param_from_cpu_backup(param: torch.Tensor, backup: torch.Tensor) -> None:
+    if isinstance(param, DTensor) and isinstance(backup, DTensor):
+        param._local_tensor.copy_(backup._local_tensor, non_blocking=True)
+    else:
+        param.copy_(backup, non_blocking=True)
 
 
 @dataclass(frozen=True)
@@ -67,23 +100,28 @@ class _TensorBackuperNormal(TensorBackuper):
     def backup(self, tag: str) -> None:
         backup_dict = self._backups[tag]
         for name, param in self._source_getter():
-            if name not in backup_dict:
-                backup_dict[name] = torch.empty_like(param, device=torch.device("cpu"), pin_memory=True)
-            backup_dict[name].copy_(param.detach(), non_blocking=True)
-        torch.cuda.synchronize()
+            backup_dict[name] = _copy_param_to_cpu_backup(param, backup_dict.get(name))
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
 
     @torch.no_grad()
     def copy(self, *, src_tag: str, dst_tag: str):
         for name in self._backups[dst_tag]:
-            self._backups[dst_tag][name].copy_(self._backups[src_tag][name])
+            dst_t = self._backups[dst_tag][name]
+            src_t = self._backups[src_tag][name]
+            if isinstance(dst_t, DTensor) and isinstance(src_t, DTensor):
+                dst_t._local_tensor.copy_(src_t._local_tensor)
+            else:
+                dst_t.copy_(src_t)
 
     @torch.no_grad()
     def restore(self, tag: str) -> None:
         backup_dict = self._backups[tag]
         for name, param in self._source_getter():
             assert name in backup_dict
-            param.copy_(backup_dict[name], non_blocking=True)
-        torch.cuda.synchronize()
+            _restore_param_from_cpu_backup(param, backup_dict[name])
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
 
 
 class _TensorBackuperMainCast(TensorBackuper):

@@ -81,6 +81,7 @@ def get_args():
         # Each pipeline stage must hold whole EP groups, so auto PP only fills the ranks EP leaves.
         and world_size % args.expert_model_parallel_size == 0
         and world_size > args.expert_model_parallel_size
+        and not getattr(args, "use_megatron_fsdp", False)
         and not os.environ.get("CONVERT_KEEP_PP1")
     )
     if auto_pipeline_parallel:
@@ -139,6 +140,24 @@ def main():
 
     bridge.load_weights(model, hf_model_path, memory_efficient=True)
     print(f"Model loaded: {hf_model_path}")
+
+    if getattr(args, "use_megatron_fsdp", False):
+        from megatron.core.distributed import FullyShardedDataParallel as megatron_FSDP
+        from megatron.core.process_groups_config import ProcessGroupCollection
+        from megatron.core.utils import get_model_config
+        from megatron.training.training import get_megatron_ddp_config, wrap_model_chunks_with_ddp
+
+        config = get_model_config(model[0])
+        ddp_config = get_megatron_ddp_config(args)
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        model = wrap_model_chunks_with_ddp(
+            model,
+            config,
+            ddp_config,
+            use_layer_wise_distributed_optimizer=False,
+            DP=megatron_FSDP,
+            pg_collection=pg_collection,
+        )
 
     print_memory("after loading model")
     torch.cuda.synchronize()

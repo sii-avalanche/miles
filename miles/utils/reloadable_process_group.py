@@ -278,7 +278,27 @@ def _forward_remaining_collectives():
             continue
         if name in vars(ReloadableProcessGroup):
             continue
-        if not callable(getattr(dist.ProcessGroup, name, None)):
+        attr = getattr(dist.ProcessGroup, name, None)
+        if isinstance(attr, property):
+
+            def make_prop(prop_name, has_setter):
+                def _getter(self):
+                    inner = self.group
+                    if inner is None:
+                        raise RuntimeError("ReloadableProcessGroup: inner PG is None, call reload() first.")
+                    return getattr(inner, prop_name)
+
+                def _setter(self, val):
+                    inner = self.group
+                    if inner is None:
+                        raise RuntimeError("ReloadableProcessGroup: inner PG is None, call reload() first.")
+                    setattr(inner, prop_name, val)
+
+                return property(_getter, _setter if has_setter else None)
+
+            setattr(ReloadableProcessGroup, name, make_prop(name, attr.fset is not None))
+            continue
+        if not callable(attr):
             continue
 
         def make(method):

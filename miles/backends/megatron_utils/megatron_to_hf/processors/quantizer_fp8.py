@@ -13,19 +13,41 @@ from ...sglang import (
 )
 
 
+def _module_path_match(ignored: str, prefix: str) -> bool:
+    ignored = ignored.rstrip(".")
+    prefix = prefix.rstrip(".")
+    if ignored == prefix:
+        return True
+    if prefix.startswith(ignored + "."):
+        return True
+    return ("." + ignored + ".") in ("." + prefix + ".")
+
+
+def _is_module_not_converted(param_name: str, ignored_layers: list[str]) -> bool:
+    if not ignored_layers:
+        return False
+    prefix = param_name[:-len(".weight")] if param_name.endswith(".weight") else param_name
+    return any(_module_path_match(ignored, prefix) for ignored in ignored_layers)
+
+
 def quantize_params_fp8(args, megatron_name, converted_named_params, quantization_config):
     assert quantization_config["quant_method"] == "fp8"
     fmt = quantization_config.get("fmt", "e4m3")
     assert fmt == "e4m3", f"Unsupported FP8 format: {fmt}"
     assert quantization_config["activation_scheme"] == "dynamic"
     weight_block_size = quantization_config.get("weight_block_size", None)
+    ignored_layers = (
+        quantization_config.get("modules_to_not_convert")
+        or quantization_config.get("ignored_layers")
+        or []
+    )
 
-    decoder_layers_pattern = r"module\.module\.decoder\.layers\.(\d+)\.(.+)"
+    decoder_layers_pattern = r"(?:module\.)+decoder\.layers\.(\d+)\.(.+)"
     match = re.match(decoder_layers_pattern, megatron_name)
 
     if not match:
         # check mtp layers
-        mtp_layer_pattern = r"module\.module\.mtp\.layers\.(\d+)\.(.+)"
+        mtp_layer_pattern = r"(?:module\.)+mtp\.layers\.(\d+)\.(.+)"
         match = re.match(mtp_layer_pattern, megatron_name)
         if not match:
             return converted_named_params
@@ -49,7 +71,10 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
                 # TODO: find a clearer way.
                 if converted_name.endswith("_scale"):
                     continue
-                quantize_named_params.extend(_quantize_param(args, converted_name, param, weight_block_size))
+                if _is_module_not_converted(converted_name, ignored_layers):
+                    quantize_named_params.append((converted_name, param))
+                else:
+                    quantize_named_params.extend(_quantize_param(args, converted_name, param, weight_block_size))
 
             return quantize_named_params
 
@@ -64,7 +89,10 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
         ]:
             quantize_named_params = []
             for converted_name, param in converted_named_params:
-                quantize_named_params.extend(_quantize_param(args, converted_name, param, weight_block_size))
+                if _is_module_not_converted(converted_name, ignored_layers):
+                    quantize_named_params.append((converted_name, param))
+                else:
+                    quantize_named_params.extend(_quantize_param(args, converted_name, param, weight_block_size))
 
             return quantize_named_params
 
@@ -101,7 +129,10 @@ def quantize_params_fp8(args, megatron_name, converted_named_params, quantizatio
     if rest in fp8_param_names:
         quantize_named_params = []
         for converted_name, param in converted_named_params:
-            quantize_named_params.extend(_quantize_param(args, converted_name, param, weight_block_size))
+            if _is_module_not_converted(converted_name, ignored_layers):
+                quantize_named_params.append((converted_name, param))
+            else:
+                quantize_named_params.extend(_quantize_param(args, converted_name, param, weight_block_size))
 
         return quantize_named_params
 

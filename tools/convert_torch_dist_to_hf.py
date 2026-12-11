@@ -96,7 +96,32 @@ def get_layer_param(args, name, param):
         yield from get_expert_param(args, name, param)
 
 
+def _merge_fsdp_swiglu_state_dict(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Re-concatenate ``*_w`` and ``*_v`` SwiGLU weight pairs written by Megatron-FSDP checkpoints."""
+    if not any(k.endswith("_w") for k in state_dict):
+        return state_dict
+    merged: dict[str, torch.Tensor] = {}
+    consumed_v: set[str] = set()
+    for key, val in state_dict.items():
+        if key in consumed_v:
+            continue
+        if key.endswith("_w"):
+            base = key[:-2]
+            v_key = f"{base}_v"
+            if v_key in state_dict and "linear_fc1" in base:
+                v_val = state_dict[v_key]
+                consumed_v.add(v_key)
+                if val.ndim == 3 and v_val.ndim == 3:
+                    merged[base] = torch.cat([val, v_val], dim=1)
+                else:
+                    merged[base] = torch.cat([val, v_val], dim=0)
+                continue
+        merged[key] = val
+    return merged
+
+
 def get_named_params(args, state_dict):
+    state_dict = _merge_fsdp_swiglu_state_dict(state_dict)
     for name, param in state_dict.items():
         name = f"module.module.{name}"
         yield from get_layer_param(args, name, param)

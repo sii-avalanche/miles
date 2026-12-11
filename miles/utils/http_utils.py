@@ -174,12 +174,23 @@ class GeneralHttpClientProvider:
     _WRITE_TIMEOUT = 60.0
     _POOL_TIMEOUT = 60.0
     _TIMEOUT = httpx.Timeout(connect=_CONNECT_TIMEOUT, read=None, write=_WRITE_TIMEOUT, pool=_POOL_TIMEOUT)
-    _LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=None)
+    # Disable keep-alive connection reuse on control-plane HTTP clients (weight sync, health,
+    # pause/resume, router registration). Opening a fresh local-LAN TCP socket costs ~0.04ms
+    # and completely eliminates any stale pooled keep-alive socket ReadError mid-bucket race
+    # that could leave 1 engine out of a 160-engine NCCL broadcast collective.
+    _LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=0)
 
     # TODO: entries are never evicted and the clients are never aclose()d, so a caller that keeps
     # creating event loops (repeated asyncio.run) leaks one client and its keep-alive sockets per
     # loop. Today's call sites use a bounded number of loops; add eviction before that stops holding.
     _clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
+
+    @classmethod
+    async def reset(cls) -> None:
+        """Discard connections on the owning loop after a settled failed sync."""
+        client = cls._clients.pop(asyncio.get_running_loop(), None)
+        if client is not None:
+            await client.aclose()
 
     @classmethod
     def client(cls) -> httpx.AsyncClient:
@@ -317,7 +328,7 @@ def init_http_client(args):
     _client_concurrency = max(_client_concurrency, args.sglang_server_concurrency)
     if _http_client is None:
         _http_client = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=_client_concurrency),
+            limits=httpx.Limits(max_connections=_client_concurrency, keepalive_expiry=3.0),
             timeout=httpx.Timeout(None),
         )
 
@@ -351,7 +362,7 @@ def _init_ray_distributed_post(args):
         def __init__(self, *, concurrency: int):
             # Lazy creation to this actor's event loop
             self._client = httpx.AsyncClient(
-                limits=httpx.Limits(max_connections=max(1, concurrency)),
+                limits=httpx.Limits(max_connections=max(1, concurrency), keepalive_expiry=3.0),
                 timeout=httpx.Timeout(None),
             )
 

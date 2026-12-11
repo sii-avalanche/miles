@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
+from torch.distributed._tensor import DTensor
 from tqdm import tqdm
 
 from miles.backends.megatron_utils.megatron_to_hf import convert_to_hf
@@ -35,7 +36,10 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         parallel = get_parallel_state()
-        self._convert_experts_before_gather = parallel.etp.size == 1
+        self._has_fsdp_dtensor = any(
+            isinstance(param, DTensor) for _, param in named_params_and_buffers(self.args, self.model)
+        )
+        self._convert_experts_before_gather = parallel.etp.size == 1 and not self._has_fsdp_dtensor
         non_expert_infos, expert_infos = _get_megatron_local_param_infos(
             self.args, self.model, gather_pp=self.placement.gather_pp
         )
@@ -146,19 +150,65 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             )
 
 
+def _unshard_dtensor_if_needed(info: ParamInfo, param_or_tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Unshard Megatron-FSDP DTensor parameters collectively across their FSDP device mesh."""
+    if not isinstance(param_or_tensor, DTensor):
+        return param_or_tensor.to(device=device, non_blocking=True)
+
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import uneven_dtensor_to_full_tensor
+
+    dtensor = param_or_tensor
+    if not dtensor._local_tensor.is_cuda:
+        local_cuda = dtensor._local_tensor.to(device=device, non_blocking=True)
+        dtensor = DTensor.from_local(
+            local_cuda,
+            device_mesh=dtensor.device_mesh,
+            placements=dtensor.placements,
+            shape=dtensor.shape,
+            stride=dtensor.stride(),
+        )
+    full_tensor = uneven_dtensor_to_full_tensor(dtensor)
+    tp_state = get_parallel_state().etp if is_routed_expert_param(info.name) else get_parallel_state().tp
+    if tp_state.size > 1 and info.shape != full_tensor.shape:
+        partition_dim = info.attrs.get("partition_dim", -1)
+        if partition_dim < 0:
+            for dim_idx, (local_d, full_d) in enumerate(zip(info.shape, full_tensor.shape, strict=True)):
+                if local_d * tp_state.size == full_d:
+                    partition_dim = dim_idx
+                    break
+        assert partition_dim >= 0, (
+            f"Cannot infer TP partition dim for DTensor {info.name}: local={info.shape}, full={full_tensor.shape}"
+        )
+        full_tensor = full_tensor.chunk(tp_state.size, dim=partition_dim)[tp_state.rank].contiguous()
+    return full_tensor
+
+
 def _load_or_allocate_params(param_infos: Sequence[ParamInfo], megatron_local_weights) -> list[torch.Tensor]:
     """Owners load from the weight source; other ranks allocate receive buffers."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    pp = get_parallel_state().pp
+    pp_ranks = set(dist.get_process_group_ranks(pp.group)) if pp.size > 1 else {dist.get_rank()}
     params = []
     for info in param_infos:
-        if dist.get_rank() == info.src_rank:
+        # Under Megatron-FSDP, every DP/EDP rank in the owning PP stage holds a DTensor shard
+        # and must participate collectively in uneven_dtensor_to_full_tensor.
+        raw = megatron_local_weights.get(info.name)
+        if isinstance(raw, DTensor) and (pp.size == 1 or info.src_rank not in pp_ranks or dist.get_rank() == info.src_rank):
             params.append(
                 torch.nn.Parameter(
-                    megatron_local_weights[info.name].to(device=torch.cuda.current_device(), non_blocking=True),
+                    _unshard_dtensor_if_needed(info, raw, device),
+                    requires_grad=False,
+                )
+            )
+        elif dist.get_rank() == info.src_rank:
+            params.append(
+                torch.nn.Parameter(
+                    _unshard_dtensor_if_needed(info, raw, device),
                     requires_grad=False,
                 )
             )
         else:
-            params.append(torch.empty(info.shape, dtype=info.dtype, device=torch.cuda.current_device()))
+            params.append(torch.empty(info.shape, dtype=info.dtype, device=device))
     torch.cuda.synchronize()
     return params
 
@@ -300,17 +350,21 @@ def _get_megatron_local_param_infos(
     for name, param in named_params_and_buffers(args, model):
         if _is_adapter_param_name(name):
             continue
+        raw_param = getattr(param, "orig_param", param) if isinstance(param, DTensor) else param
+        param_shape = raw_param.shape
         param_infos[name] = ParamInfo(
             name=name,
             dtype=param.dtype,
-            shape=param.shape,
+            shape=param_shape,
             attrs={
-                "tensor_model_parallel": getattr(param, "tensor_model_parallel", False),
-                "partition_dim": getattr(param, "partition_dim", -1),
-                "partition_stride": getattr(param, "partition_stride", 1),
-                "parallel_mode": getattr(param, "parallel_mode", None),
+                "tensor_model_parallel": getattr(
+                    raw_param, "tensor_model_parallel", getattr(param, "tensor_model_parallel", False)
+                ),
+                "partition_dim": getattr(raw_param, "partition_dim", getattr(param, "partition_dim", -1)),
+                "partition_stride": getattr(raw_param, "partition_stride", getattr(param, "partition_stride", 1)),
+                "parallel_mode": getattr(raw_param, "parallel_mode", getattr(param, "parallel_mode", None)),
             },
-            size=param.numel() * param.element_size(),
+            size=param_shape.numel() * param.element_size(),
             src_rank=rank,
         )
 

@@ -60,13 +60,15 @@ class UpdateWeightP2P(WeightTransferProtocol):
         self._tensor_update_pending: dict[str, int] = {}
 
         self._staged_tensors: dict[str, list[tuple[str, torch.Tensor]]] = {}
+        self._transferred_params_in_sync: set[str] = set()
+        self.last_p2p_accounting: dict[str, object] = {}
         self.transfer_manager = P2PTransferManager(
             num_workers=getattr(args, "p2p_transfer_num_workers", 4),
             transfer_timeout=getattr(args, "p2p_transfer_timeout", 30.0),
         )
 
     def after_base_weights(self) -> None:
-        """Wait for all background P2P writes to complete."""
+        """Wait for all background P2P writes to complete and record parameter coverage."""
         if not self.is_sender:
             return
         self.transfer_manager.wait_transfers()
@@ -74,11 +76,31 @@ class UpdateWeightP2P(WeightTransferProtocol):
             f"Some tensors were not transferred during P2P weight update. "
             f"Pending: {self._tensor_update_pending}, Staged: {self._staged_tensors}"
         )
+        remote_keys = set(self._replica_targets[0].remote_weight_infos[0].weights_info.keys())
+        skipped_patterns = ("attn_mqa.k_scale", "attn_mqa.v_scale", "blockscale_swizzled")
+        expected_remote = {
+            k for k in remote_keys if all(pat not in k for pat in skipped_patterns)
+        }
+        missing_remote = sorted(expected_remote - self._transferred_params_in_sync)
+        self.last_p2p_accounting = {
+            "expected_remote_params": len(expected_remote),
+            "transferred_params": len(expected_remote & self._transferred_params_in_sync),
+            "missing_count": len(missing_remote),
+            "sample_missing": missing_remote[:20],
+            "pending_count": len(self._tensor_update_pending),
+            "staged_count": len(self._staged_tensors),
+        }
+        logger.info(
+            f"[P2P] Session parameter accounting on rank {self.global_rank}: "
+            f"transferred={self.last_p2p_accounting['transferred_params']}/{len(expected_remote)}, "
+            f"missing_count={len(missing_remote)}, sample_missing={missing_remote[:10]}"
+        )
 
     def begin_sync(
         self, weight_version: int, iter_buckets: Callable[..., Iterator[list[tuple[str, torch.Tensor]]]]
     ) -> bool:
         """Register shared CPU pinned memory with P2P on the first sync."""
+        self._transferred_params_in_sync = set()
         if self.is_sender and not self._model_registered:
             self._weight_memory_registry = register_cpu_memory(self._shared_params_dict, self._transfer_engine)
             self._model_registered = True
@@ -98,6 +120,7 @@ class UpdateWeightP2P(WeightTransferProtocol):
         transfer_ready_params, ready_hf_tensors = self._get_transfer_ready_params(converted_named_tensors)
 
         if transfer_ready_params and ready_hf_tensors:
+            self._transferred_params_in_sync.update(transfer_ready_params)
             last_idx = len(self._replica_targets) - 1
             for i, target in enumerate(self._replica_targets):
                 with ParallelismContext(target.parallelism_config):
@@ -235,6 +258,18 @@ class UpdateWeightP2P(WeightTransferProtocol):
 
         original_post_load_weights = getattr(model_loader_module, post_load_weights_attr)
         setattr(model_loader_module, post_load_weights_attr, lambda *args, **kwargs: None)
+        original_initialize_dummy_weights = getattr(model_loader_module, "initialize_dummy_weights", None)
+
+        def _fast_cpu_replica_dummy_init(model, *args, **kwargs):
+            # Skip expensive CPU RNG + FP16->FP8 casts on weights that load_weights()
+            # immediately overwrites; only initialize block scales to finite 1.0 so
+            # post-init scale layout transforms (e.g. DeepGEMM UE8M0) see valid scales.
+            for name, param in model.named_parameters():
+                if name.endswith("weight_scale_inv") and torch.is_floating_point(param):
+                    param.data.fill_(1.0)
+
+        if original_initialize_dummy_weights is not None:
+            setattr(model_loader_module, "initialize_dummy_weights", _fast_cpu_replica_dummy_init)
         try:
             with ParallelismContext(parallelism_config):
                 model = get_model(
@@ -244,6 +279,8 @@ class UpdateWeightP2P(WeightTransferProtocol):
                 )
         finally:
             setattr(model_loader_module, post_load_weights_attr, original_post_load_weights)
+            if original_initialize_dummy_weights is not None:
+                setattr(model_loader_module, "initialize_dummy_weights", original_initialize_dummy_weights)
 
         # Also patch the instance method for subsequent load_weights() calls
         # (deepseek_weight_loader.py:342 calls self.post_load_weights() at the end).
@@ -255,7 +292,22 @@ class UpdateWeightP2P(WeightTransferProtocol):
                 param_data = param.data
                 if param_data.device.type != "cpu":
                     param_data = param_data.cpu()
-                param.data = param_data.pin_memory()
+                if param_data.is_contiguous():
+                    param.data = param_data.pin_memory()
+                else:
+                    # Preserve non-contiguous TMA/column-major strides (e.g. DeepGEMM UE8M0 scales)
+                    # so raw linear RDMA writes match the remote GPU tensor's memory layout 1:1.
+                    storage_elems = param_data.untyped_storage().nbytes() // param_data.element_size()
+                    flat_src = torch.empty(0, dtype=param_data.dtype).set_(
+                        param_data.untyped_storage(), 0, (storage_elems,), (1,)
+                    )
+                    pinned_flat = flat_src.pin_memory()
+                    param.data = torch.as_strided(
+                        pinned_flat,
+                        param_data.shape,
+                        param_data.stride(),
+                        param_data.storage_offset(),
+                    )
         else:
             for name, param in model.named_parameters():
                 assert name in self._shared_params_dict, f"[P2P-Shared] Parameter {name} not found in shared buffers"

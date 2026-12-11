@@ -32,6 +32,17 @@ def convert_to_hf(args, model_name, name, param, quantization_config=None, packe
     return quantize_params(args, name, converted_named_tensors, quantization_config, packed_weight_basenames)
 
 
+def convert_to_hf_with_pre_quant(args, model_name, name, param, quantization_config=None, packed_weight_basenames=None):
+    """Like ``convert_to_hf``, also returning the pre-quantization HF named tensors."""
+    param = remove_padding(name, param, args.vocab_size)
+
+    converted_named_tensors = list(_convert_to_hf_core(args, model_name, name, param))
+    quantized_named_tensors = list(
+        quantize_params(args, name, converted_named_tensors, quantization_config, packed_weight_basenames)
+    )
+    return converted_named_tensors, quantized_named_tensors
+
+
 # TODO optimize code details
 def _convert_to_hf_core(args, model_name, name, param):
     model_name = model_name.lower()
@@ -58,7 +69,7 @@ def _convert_to_hf_core(args, model_name, name, param):
         converted_named_tensors = convert_qwen3_5_to_hf(args, name, param)
     elif "qwen2" in model_name or "qwen3" in model_name:
         converted_named_tensors = convert_qwen2_to_hf(args, name, param)
-    elif "deepseekv4" in model_name:
+    elif "deepseekv4" in model_name or "deepseek_v4" in model_name or "n266" in model_name:
         converted_named_tensors = convert_deepseekv4_to_hf(args, name, param)
     elif "inkling" in model_name:
         converted_named_tensors = convert_inkling_to_hf(args, name, param)

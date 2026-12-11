@@ -139,6 +139,7 @@ V4 = DeepSeekV4Family()
 _FAMILIES = {
     "deepseek_v32": V32,
     "deepseek_v4": V4,
+    "dmodel_deepseek_v4_flash": V4,
 }
 
 

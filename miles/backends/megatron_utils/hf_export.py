@@ -19,6 +19,7 @@ from miles.backends.training_utils.parallel import get_parallel_state
 from miles.backends.training_utils.weight_update.snapshot_publisher import SnapshotPublisher
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
+from miles.utils.hf_utils.param_name_remap import get_param_name_remap
 from miles.utils.megatron_bridge_utils import patch_megatron_model
 
 logger = logging.getLogger(__name__)
@@ -103,25 +104,29 @@ def add_uncovered_source_tensors(checkpoint_dir: Path, source: Path) -> None:
     index = json.loads((checkpoint_dir / index_name).read_text())
     exported = index["weight_map"]
     source_map = json.loads((source / index_name).read_text())["weight_map"]
-    covered = {name.rsplit(".", depth)[0] for name in exported for depth in range(1, name.count(".") + 1)}
+    remap = get_param_name_remap(source / "config.json", source_map)
+    exported_names = {remap(name): name for name in exported}
+    if len(exported_names) != len(exported):
+        raise ValueError("Multiple exported tensors map to the same HF parameter")
+    covered = {name.rsplit(".", depth)[0] for name in exported_names for depth in range(1, name.count(".") + 1)}
     with ExitStack() as stack:
         source_files = {name: stack.enter_context(safe_open(source / name, "pt")) for name in set(source_map.values())}
         exported_files = {
             name: stack.enter_context(safe_open(checkpoint_dir / name, "pt")) for name in set(exported.values())
         }
-        mismatched = sorted(
-            name
-            for name, file in exported.items()
-            if name in source_map
-            and source_files[source_map[name]].get_slice(name).get_shape()
-            != exported_files[file].get_slice(name).get_shape()
-        )
-        assert not mismatched, f"HF tensors of another shape than in {source}: {mismatched[:8]}"
-        kept = {
-            name: source_files[file].get_tensor(name)
-            for name, file in source_map.items()
-            if name not in exported and name.rsplit(".", 1)[0] not in covered
-        }
+        kept = {}
+        for source_name, source_file in source_map.items():
+            name = remap(source_name)
+            if name in exported_names:
+                exported_name = exported_names[name]
+                source_shape = source_files[source_file].get_slice(source_name).get_shape()
+                exported_shape = exported_files[exported[exported_name]].get_slice(exported_name).get_shape()
+                if source_shape != exported_shape:
+                    raise ValueError(f"HF tensor shape mismatch for {name}: {source_shape} vs {exported_shape}")
+            elif name.rsplit(".", 1)[0] not in covered:
+                if name in kept:
+                    raise ValueError(f"Multiple uncovered source tensors map to {name}")
+                kept[name] = source_files[source_file].get_tensor(source_name)
     if not kept:
         return
     shard = f"model-{len(set(exported.values())) + 1:05d}.safetensors"
