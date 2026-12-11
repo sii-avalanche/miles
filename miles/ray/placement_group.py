@@ -336,7 +336,11 @@ async def update_weights(
 async def _maybe_log_inference_engine_weight_checksums(
     args, *, inference_controller: BaseWorkerHandle, rollout_id: int | None, trainer_model_id: str | None
 ) -> None:
-    if os.environ.get("MILES_SKIP_WEIGHT_CHECKSUM", "").lower() in ("1", "true", "yes"):
+    if getattr(args, "skip_weight_checksum", False) or os.environ.get("MILES_SKIP_WEIGHT_CHECKSUM", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
         return
     if not is_event_logger_initialized():
         return

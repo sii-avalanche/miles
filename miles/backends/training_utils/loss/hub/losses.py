@@ -117,7 +117,9 @@ def policy_loss_function(
     calculate_entropy = args.entropy_coef != 0 or args.observe_training_entropy
     rollout_sampling_mask = get_rollout_sampling_masks(batch) if args.use_sampling_support_replay else None
 
-    if (cached := batch.pop("_chunked_lm_head_cache", None)) is not None:
+    from miles.backends.training_utils.loss.hub.chunked_lm_head import consume_chunked_lm_head_cache
+
+    if (cached := consume_chunked_lm_head_cache(batch)) is not None:
         log_probs_and_entropy = cached
     else:
         log_probs_and_entropy = get_log_probs_and_entropy(

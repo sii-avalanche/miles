@@ -55,6 +55,11 @@ except ImportError:
 CHUNKED_LM_HEAD_CACHE_KEY = "_chunked_lm_head_cache"
 
 
+def consume_chunked_lm_head_cache(batch: RolloutBatch) -> dict[str, list[torch.Tensor]] | None:
+    """Pop and return precomputed logprob/entropy tensors produced by ``chunked_train_output_processor``."""
+    return batch.pop(CHUNKED_LM_HEAD_CACHE_KEY, None)
+
+
 def should_use_chunked_lm_head_forward_only(
     args: Namespace,
     f: Callable[..., Any],
