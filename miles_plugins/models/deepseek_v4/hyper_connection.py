@@ -84,6 +84,8 @@ class IdentityHyperConnectionModule(MegatronModule):
     ``alpha_pre`` ([1]), and ``alpha_post`` ([1]) (no ``alpha_res``).
     """
 
+    tensor_model_parallel = False
+
     def __init__(self, config: TransformerConfig, layer_number: int):
         super().__init__(config)
         self.config = config
@@ -94,6 +96,7 @@ class IdentityHyperConnectionModule(MegatronModule):
         self.compute_h_eps = 1e-6
 
         self.mapping_proj = nn.Linear(self.n * self.hidden_size, 2 * self.n, bias=False)
+        self.mapping_proj.tensor_model_parallel = False
         init_alpha = config.mhc_init_gating_factor
         self.alpha_pre = nn.Parameter(torch.full((1,), init_alpha))
         self.alpha_post = nn.Parameter(torch.full((1,), init_alpha))

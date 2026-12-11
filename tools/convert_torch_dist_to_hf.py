@@ -128,6 +128,9 @@ def get_named_params(args, state_dict):
 
 
 def save_tensors(args, model_name, state_dict, output_dir, chunk_size, vocab_size=None):
+    from miles.backends.megatron_utils.megatron_to_hf.deepseekv4 import reset_deepseekv4_conversion_state
+
+    reset_deepseekv4_conversion_state()
     # for miles update_weight compatible
     args.sglang_enable_ep_moe = False
 

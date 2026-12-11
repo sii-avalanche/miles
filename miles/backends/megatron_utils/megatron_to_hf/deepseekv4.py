@@ -1,3 +1,5 @@
+import json
+import os
 import re
 
 import torch
@@ -6,16 +8,24 @@ import torch
 _PENDING_ALPHAS: dict[str, dict[str, torch.Tensor]] = {}
 
 
+def reset_deepseekv4_conversion_state() -> None:
+    """Clear buffered hyper-connection alpha segments before a new export/sync pass."""
+    _PENDING_ALPHAS.clear()
+
+
 def _is_identity_hc(args) -> bool:
-    if getattr(args, "hc_residual_mode", None) == "identity":
-        return True
-    if getattr(args, "hyper_connection_residual_mode", None) == "identity":
-        return True
+    for attr in ("hc_residual_mode", "hyper_connection_residual_mode"):
+        mode = getattr(args, attr, None)
+        if mode is not None:
+            return mode == "identity"
     hf_config = getattr(args, "hf_config", None)
-    if getattr(hf_config, "hc_residual_mode", None) == "identity":
-        return True
-    model_name = (getattr(args, "model_name", None) or "").lower()
-    return "n266" in model_name
+    if hf_config is not None and getattr(hf_config, "hc_residual_mode", None) is not None:
+        return hf_config.hc_residual_mode == "identity"
+    hf_ckpt = getattr(args, "hf_checkpoint", None)
+    if isinstance(hf_ckpt, str) and os.path.isfile(os.path.join(hf_ckpt, "config.json")):
+        with open(os.path.join(hf_ckpt, "config.json"), encoding="utf-8") as f:
+            return json.load(f).get("hc_residual_mode") == "identity"
+    return False
 
 
 def _packed_alphas(name: str, param, *, identity_hc: bool = False):

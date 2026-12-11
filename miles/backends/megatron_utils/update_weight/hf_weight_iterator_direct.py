@@ -79,6 +79,9 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             ]
 
     def _iter_hf_param_units(self, weights, *, materialize):
+        from miles.backends.megatron_utils.megatron_to_hf.deepseekv4 import reset_deepseekv4_conversion_state
+
+        reset_deepseekv4_conversion_state()
         rank = dist.get_rank()
 
         pbar = tqdm(

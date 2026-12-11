@@ -87,6 +87,8 @@ def normalize_dsv4_args(args: Namespace) -> None:
             if getattr(args, "qkv_format", "thd") != "thd":
                 raise ValueError("--dsv4-impl megatron with context_parallel_size > 1 requires --qkv-format thd.")
             args.cp_partition_mode = "contiguous"
+            if getattr(args, "sequence_packing_scheduler", None) is None:
+                args.sequence_packing_scheduler = "external"
 
 
 def _validate_impl(args: Namespace) -> None:
