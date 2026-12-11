@@ -449,8 +449,10 @@ def _dsv4_attention_module_spec(config, backend=None):
 
 
 def _is_identity_hc(args) -> bool:
-    if getattr(args, "hc_residual_mode", None) == "identity":
-        return True
+    for attr in ("hyper_connection_residual_mode", "hc_residual_mode"):
+        mode = getattr(args, attr, None)
+        if mode is not None:
+            return mode == "identity"
     hf_config = getattr(args, "hf_config", None)
     return getattr(hf_config, "hc_residual_mode", None) == "identity"
 

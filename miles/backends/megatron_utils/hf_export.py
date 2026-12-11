@@ -13,6 +13,10 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from miles.backends.megatron_utils.lora.utils import is_lora_model
+from miles.backends.megatron_utils.megatron_to_hf.deepseekv4 import (
+    assert_deepseekv4_conversion_complete,
+    reset_deepseekv4_conversion_state,
+)
 from miles.backends.megatron_utils.named_weights import named_params_and_buffers
 from miles.backends.training_utils.checkpoint.io import write_checkpoint_dir
 from miles.backends.training_utils.parallel import get_parallel_state
@@ -53,11 +57,16 @@ def save_hf_model(
     def write_weights(checkpoint_dir: Path):
         if args.megatron_to_hf_mode == "raw" and not is_lora_model(model):
             # LoRA needs Bridge to merge the adapter into the base weights
-            publisher.write_model(
-                checkpoint_dir,
-                weights=dict(named_params_and_buffers(args, model, convert_to_global_name=True)),
-                hf_checkpoint=args.hf_checkpoint,
-            )
+            reset_deepseekv4_conversion_state()
+            try:
+                publisher.write_model(
+                    checkpoint_dir,
+                    weights=dict(named_params_and_buffers(args, model, convert_to_global_name=True)),
+                    hf_checkpoint=args.hf_checkpoint,
+                )
+                assert_deepseekv4_conversion_complete()
+            finally:
+                reset_deepseekv4_conversion_state()
             if torch.distributed.get_rank() == 0:
                 add_uncovered_source_tensors(checkpoint_dir, Path(args.hf_checkpoint))
         else:

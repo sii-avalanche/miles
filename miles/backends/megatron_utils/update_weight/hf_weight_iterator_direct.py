@@ -79,7 +79,10 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             ]
 
     def _iter_hf_param_units(self, weights, *, materialize):
-        from miles.backends.megatron_utils.megatron_to_hf.deepseekv4 import reset_deepseekv4_conversion_state
+        from miles.backends.megatron_utils.megatron_to_hf.deepseekv4 import (
+            assert_deepseekv4_conversion_complete,
+            reset_deepseekv4_conversion_state,
+        )
 
         reset_deepseekv4_conversion_state()
         rank = dist.get_rank()
@@ -89,31 +92,37 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             disable=rank != 0,
             desc="Update weights",
         )
-        for param_infos in self._non_expert_batches:
-            named_params = _materialize_non_expert_batch(
-                self.args, param_infos, weights, gather_pp=self.placement.gather_pp
-            )
-            if materialize:
-                yield from self._convert_to_hf_param_units(named_params)
-            del named_params
-            pbar.update(1)
-        for batch in self._expert_batches:
-            if self._convert_experts_before_gather:
-                units = self._convert_and_gather_expert_batch(batch, weights)
-                if materialize:
-                    yield from units
-                del units
-            else:
-                # ETP shards must form complete experts before conversion/quantization.
-                named_params = _gather_megatron_expert_batch(
-                    self.args, batch.param_infos, weights, gather_pp=self.placement.gather_pp
+        try:
+            for param_infos in self._non_expert_batches:
+                named_params = _materialize_non_expert_batch(
+                    self.args, param_infos, weights, gather_pp=self.placement.gather_pp
                 )
                 if materialize:
                     yield from self._convert_to_hf_param_units(named_params)
                 del named_params
-            pbar.update(1)
-        pbar.close()
-        yield from _iter_mm_tower_units(self.args, materialize=materialize)
+                pbar.update(1)
+            for batch in self._expert_batches:
+                if self._convert_experts_before_gather:
+                    units = self._convert_and_gather_expert_batch(batch, weights)
+                    if materialize:
+                        yield from units
+                    del units
+                else:
+                    # ETP shards must form complete experts before conversion/quantization.
+                    named_params = _gather_megatron_expert_batch(
+                        self.args, batch.param_infos, weights, gather_pp=self.placement.gather_pp
+                    )
+                    if materialize:
+                        yield from self._convert_to_hf_param_units(named_params)
+                    del named_params
+                pbar.update(1)
+            pbar.close()
+            yield from _iter_mm_tower_units(self.args, materialize=materialize)
+            if materialize:
+                assert_deepseekv4_conversion_complete()
+        finally:
+            pbar.close()
+            reset_deepseekv4_conversion_state()
 
     def _convert_and_gather_expert_batch(self, batch: _ExpertBatch, weights):
         """Convert once per expert across EP/EDP, then gather HF weights and scales."""
@@ -196,14 +205,9 @@ def _load_or_allocate_params(param_infos: Sequence[ParamInfo], megatron_local_we
         # Under Megatron-FSDP, every DP/EDP rank in the owning PP stage holds a DTensor shard
         # and must participate collectively in uneven_dtensor_to_full_tensor.
         raw = megatron_local_weights.get(info.name)
-        if isinstance(raw, DTensor) and (pp.size == 1 or info.src_rank not in pp_ranks or dist.get_rank() == info.src_rank):
-            params.append(
-                torch.nn.Parameter(
-                    _unshard_dtensor_if_needed(info, raw, device),
-                    requires_grad=False,
-                )
-            )
-        elif dist.get_rank() == info.src_rank:
+        is_owner = dist.get_rank() == info.src_rank
+        participates_in_fsdp_unshard = isinstance(raw, DTensor) and (pp.size == 1 or info.src_rank not in pp_ranks)
+        if is_owner or participates_in_fsdp_unshard:
             params.append(
                 torch.nn.Parameter(
                     _unshard_dtensor_if_needed(info, raw, device),

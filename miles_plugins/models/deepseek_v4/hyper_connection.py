@@ -48,6 +48,58 @@ def _compiled_ihc_aggregate(x: Tensor, h_pre: Tensor, n: int, hidden_size: int) 
     return torch.sum(h_pre.float().unsqueeze(-1) * x_streams, dim=2).to(x.dtype)
 
 
+class _IHCAggregateInto(torch.autograd.Function):
+    """FP32 n-stream iHC aggregation that writes directly into caller-owned detached storage."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, h_pre: Tensor, out: Tensor) -> Tensor:
+        if h_pre.dim() != 3 or x.dim() != 3:
+            raise ValueError(
+                f"iHC-aggregate expects 3D x [s, b, n*C] and h_pre [s, b, n], got {tuple(x.shape)} and {tuple(h_pre.shape)}"
+            )
+        s, b, n = h_pre.shape
+        if x.shape[:2] != (s, b) or n <= 0 or x.shape[2] % n != 0:
+            raise ValueError(
+                f"iHC-aggregate input shape {tuple(x.shape)} incompatible with h_pre shape {tuple(h_pre.shape)}"
+            )
+        hidden_size = x.shape[2] // n
+        expected_shape = (s, b, hidden_size)
+        if out.shape != expected_shape:
+            raise ValueError(
+                f"iHC-aggregate output shape {tuple(out.shape)} does not match {expected_shape}"
+            )
+        if out.dtype != x.dtype or out.device != x.device:
+            raise ValueError("iHC-aggregate output dtype/device must match x")
+        if not out.is_contiguous():
+            raise ValueError("iHC-aggregate caller-owned output must be contiguous")
+        if out.requires_grad:
+            raise ValueError("iHC-aggregate caller-owned output must be a detached tensor")
+
+        if x.is_cuda and os.environ.get("MILES_DISABLE_IHC_COMPILE", "0") != "1":
+            res = _compiled_ihc_aggregate(x, h_pre, n, hidden_size)
+        else:
+            x_streams = x.view(s, b, n, hidden_size).float()
+            res = torch.sum(h_pre.float().unsqueeze(-1) * x_streams, dim=2).to(x.dtype)
+
+        with torch.no_grad():
+            out.copy_(res)
+        ctx.save_for_backward(x, h_pre)
+        # Return a fresh TensorImpl view aliasing `out` so autograd attaches grad_fn to the
+        # returned view while keeping the caller's input arena tensor `out.requires_grad == False`.
+        return out.view_as(out)
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor):
+        x, h_pre = ctx.saved_tensors
+        s, b, n = h_pre.shape
+        hidden_size = x.shape[2] // n
+        grad_output_fp32 = grad_output.float().unsqueeze(2)
+        x_streams_fp32 = x.view(s, b, n, hidden_size).float()
+        grad_x = (grad_output_fp32 * h_pre.float().unsqueeze(-1)).reshape(s, b, n * hidden_size)
+        grad_h_pre = torch.sum(grad_output_fp32 * x_streams_fp32, dim=-1)
+        return grad_x.to(dtype=x.dtype), grad_h_pre.to(dtype=h_pre.dtype), None
+
+
 @torch.compile
 def _compiled_ihc_apply_h_post(x: Tensor, h_post: Tensor, n: int) -> Tensor:
     s, b, _ = h_post.shape
@@ -93,7 +145,7 @@ class IdentityHyperConnectionModule(MegatronModule):
         self.n = config.num_residual_streams
         self.hidden_size = config.hidden_size
         self.norm_eps = config.layernorm_epsilon
-        self.compute_h_eps = 1e-6
+        self.compute_h_eps = float(getattr(config, "hc_eps", getattr(config, "mhc_compute_h_eps", 1e-6)))
 
         self.mapping_proj = nn.Linear(self.n * self.hidden_size, 2 * self.n, bias=False)
         self.mapping_proj.tensor_model_parallel = False
@@ -148,17 +200,14 @@ class IdentityHyperConnectionModule(MegatronModule):
         return h_pre.view(s, b, n), h_post.view(s, b, n), None
 
     def aggregate(self, x: Tensor, h_pre: Tensor, out: Optional[Tensor] = None) -> Tensor:
-        if x.is_cuda and os.environ.get("MILES_DISABLE_IHC_COMPILE", "0") != "1":
-            res = _compiled_ihc_aggregate(x, h_pre, self.n, self.hidden_size)
-        else:
-            s, b, _ = x.shape
-            C = self.hidden_size
-            x_streams = x.view(s, b, self.n, C).float()
-            res = torch.sum(h_pre.float().unsqueeze(-1) * x_streams, dim=2).to(x.dtype)
         if out is not None:
-            out.copy_(res)
-            return out
-        return res
+            return _IHCAggregateInto.apply(x, h_pre, out)
+        if x.is_cuda and os.environ.get("MILES_DISABLE_IHC_COMPILE", "0") != "1":
+            return _compiled_ihc_aggregate(x, h_pre, self.n, self.hidden_size)
+        s, b, _ = x.shape
+        C = self.hidden_size
+        x_streams = x.view(s, b, self.n, C).float()
+        return torch.sum(h_pre.float().unsqueeze(-1) * x_streams, dim=2).to(x.dtype)
 
     def _apply_h_post(self, x: Tensor, h_post: Tensor) -> Tensor:
         if x.is_cuda and os.environ.get("MILES_DISABLE_IHC_COMPILE", "0") != "1":

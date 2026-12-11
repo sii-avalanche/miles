@@ -128,7 +128,10 @@ def get_named_params(args, state_dict):
 
 
 def save_tensors(args, model_name, state_dict, output_dir, chunk_size, vocab_size=None):
-    from miles.backends.megatron_utils.megatron_to_hf.deepseekv4 import reset_deepseekv4_conversion_state
+    from miles.backends.megatron_utils.megatron_to_hf.deepseekv4 import (
+        assert_deepseekv4_conversion_complete,
+        reset_deepseekv4_conversion_state,
+    )
 
     reset_deepseekv4_conversion_state()
     # for miles update_weight compatible
@@ -140,18 +143,22 @@ def save_tensors(args, model_name, state_dict, output_dir, chunk_size, vocab_siz
     current_size = 0
     total_size = 0
     modeltensors = [{}]
-    for name, param in get_named_params(args, state_dict):
-        if vocab_size:
-            param = remove_padding(name, param, vocab_size)
-        converted_named_tensors = convert_to_hf(args, model_name, name, param)
-        for converted_name, converted_param in converted_named_tensors:
-            tensor_size = converted_param.numel() * converted_param.element_size()
-            if tensor_size + current_size > chunk_size:
-                modeltensors.append({})
-                current_size = 0
-            modeltensors[-1][converted_name] = converted_param
-            current_size += tensor_size
-            total_size += tensor_size
+    try:
+        for name, param in get_named_params(args, state_dict):
+            if vocab_size:
+                param = remove_padding(name, param, vocab_size)
+            converted_named_tensors = convert_to_hf(args, model_name, name, param)
+            for converted_name, converted_param in converted_named_tensors:
+                tensor_size = converted_param.numel() * converted_param.element_size()
+                if tensor_size + current_size > chunk_size:
+                    modeltensors.append({})
+                    current_size = 0
+                modeltensors[-1][converted_name] = converted_param
+                current_size += tensor_size
+                total_size += tensor_size
+        assert_deepseekv4_conversion_complete()
+    finally:
+        reset_deepseekv4_conversion_state()
 
     metadata = {"metadata": {"total_size": total_size}, "weight_map": {}}
 

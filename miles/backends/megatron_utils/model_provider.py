@@ -57,6 +57,8 @@ def _apply_bridge_runtime_config(provider, args: argparse.Namespace) -> None:
     # loss / sequence handling
     provider.calculate_per_token_loss = args.calculate_per_token_loss  # CP>1 VL models assert this
     provider.variable_seq_lengths = args.variable_seq_lengths
+    if getattr(args, "external_sequence_packing", False) and hasattr(provider, "external_sequence_packing"):
+        provider.external_sequence_packing = args.external_sequence_packing
 
     # An explicit zero disables draft layers for policy-only training.
     if getattr(args, "mtp_num_layers", None) is not None:

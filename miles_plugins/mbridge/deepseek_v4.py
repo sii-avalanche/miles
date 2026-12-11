@@ -1,4 +1,5 @@
 from collections import defaultdict
+from contextlib import contextmanager
 import copy
 import os
 
@@ -33,6 +34,16 @@ def _dpsk_hf_to_dmodel_native_name(name: str) -> str:
     name = name.replace(".down_proj.", ".w2.")
     name = name.replace(".up_proj.", ".w3.")
     return name
+
+
+@contextmanager
+def _temporary_default_dtype(dtype: torch.dtype):
+    prev_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        yield
+    finally:
+        torch.set_default_dtype(prev_dtype)
 
 
 class DeepseekV4SafeTensorIO(SafeTensorIO):
@@ -83,9 +94,7 @@ class DeepseekV4SafeTensorIO(SafeTensorIO):
         weight_to_file_map = self.index
         assert weight_to_file_map, f"Safetensors index is empty in {self.hf_dir}"
 
-        prev_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(torch.bfloat16)
-        try:
+        with _temporary_default_dtype(torch.bfloat16):
             ret = {}
             file_to_weight_map = defaultdict(list)
             for name in disk_names:
@@ -106,8 +115,6 @@ class DeepseekV4SafeTensorIO(SafeTensorIO):
                             weight = weight_dequant(weight, scale_inv)
                         ret[disk_to_canonical[name]] = weight
             return ret
-        finally:
-            torch.set_default_dtype(prev_dtype)
 
 
 @register_model(["deepseek_v4", "dmodel_deepseek_v4_flash"])
@@ -278,6 +285,12 @@ class DeepseekV4Bridge(DeepseekV3Bridge):
 
         config.num_residual_streams = getattr(self.hf_config, "hc_mult", 4)
         config.mhc_sinkhorn_iterations = getattr(self.hf_config, "hc_sinkhorn_iters", 20)
+        if getattr(self.hf_config, "hc_eps", None) is not None:
+            config.hc_eps = float(self.hf_config.hc_eps)
+        if hasattr(config, "hyper_connection_residual_mode"):
+            config.hyper_connection_residual_mode = (
+                "identity" if getattr(self.hf_config, "hc_residual_mode", None) == "identity" else "sinkhorn"
+            )
 
         config.csa_compress_ratios = getattr(self.hf_config, "compress_ratios", None)
         config.csa_compress_rotary_base = getattr(self.hf_config, "compress_rope_theta", 160000)

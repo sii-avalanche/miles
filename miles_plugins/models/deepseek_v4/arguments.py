@@ -8,7 +8,7 @@ Imports nothing from megatron or the plugin's kernels: argument parsing runs lon
 before tilelang can be loaded.
 """
 
-from argparse import ArgumentParser, Namespace
+from argparse import SUPPRESS, ArgumentParser, Namespace
 
 DSV4_SPEC_MODULE = "miles_plugins.models.deepseek_v4.deepseek_v4"
 
@@ -36,26 +36,45 @@ def add_dsv4_arguments(parser: ArgumentParser) -> ArgumentParser:
             "interchangeable."
         ),
     )
-    group.add_argument(
-        "--hc-residual-mode",
-        "--hyper-connection-residual-mode",
-        dest="hc_residual_mode",
-        type=str,
-        choices=["manifold", "identity"],
-        default=None,
-        help=(
-            "Hyper-connection residual mode: 'manifold' (Sinkhorn mHC with 3 alphas) or 'identity' "
-            "(N266 iHC with 2 alphas and identity stream residual). Auto-detected from hf_checkpoint "
-            "config.json when omitted."
-        ),
-    )
+    if "--hyper-connection-residual-mode" not in parser._option_string_actions:
+        group.add_argument(
+            "--hyper-connection-residual-mode",
+            "--hc-residual-mode",
+            dest="hyper_connection_residual_mode",
+            type=str,
+            choices=["sinkhorn", "manifold", "identity"],
+            default=None,
+            help=(
+                "Hyper-connection residual mode: 'sinkhorn' / 'manifold' (Sinkhorn mHC with 3 alphas) or 'identity' "
+                "(N266 iHC with 2 alphas and identity stream residual). Auto-detected from hf_checkpoint "
+                "config.json when omitted."
+            ),
+        )
+    elif "--hc-residual-mode" not in parser._option_string_actions:
+        group.add_argument(
+            "--hc-residual-mode",
+            dest="hyper_connection_residual_mode",
+            type=str,
+            choices=["sinkhorn", "manifold", "identity"],
+            default=SUPPRESS,
+            help="Backward-compatible alias for --hyper-connection-residual-mode.",
+        )
     return parser
 
 
+def _canonicalize_hc_residual_mode(mode: str | None) -> str | None:
+    if mode == "manifold":
+        return "sinkhorn"
+    return mode
+
+
 def _resolve_hc_residual_mode(args: Namespace) -> str:
-    mode = getattr(args, "hc_residual_mode", None)
-    if mode is not None:
-        return mode
+    explicit_hc = _canonicalize_hc_residual_mode(getattr(args, "hc_residual_mode", None))
+    if explicit_hc is not None:
+        return explicit_hc
+    mode = _canonicalize_hc_residual_mode(getattr(args, "hyper_connection_residual_mode", None))
+    if mode == "identity":
+        return "identity"
     hf_ckpt = getattr(args, "hf_checkpoint", None)
     if hf_ckpt:
         import json
@@ -63,9 +82,14 @@ def _resolve_hc_residual_mode(args: Namespace) -> str:
 
         cfg_path = os.path.join(hf_ckpt, "config.json")
         if os.path.isfile(cfg_path):
-            with open(cfg_path) as f:
-                return json.load(f).get("hc_residual_mode", "manifold")
-    return "manifold"
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = json.load(f)
+            cfg_mode = _canonicalize_hc_residual_mode(
+                cfg.get("hc_residual_mode") or cfg.get("hyper_connection_residual_mode")
+            )
+            if cfg_mode is not None:
+                return cfg_mode
+    return mode or "sinkhorn"
 
 
 def normalize_dsv4_args(args: Namespace) -> None:
@@ -77,7 +101,9 @@ def normalize_dsv4_args(args: Namespace) -> None:
     _validate_impl(args)
     # Both implementations take their hyper-connections from Megatron's own module.
     args.enable_hyper_connections = True
-    args.hc_residual_mode = _resolve_hc_residual_mode(args)
+    args.hyper_connection_residual_mode = _resolve_hc_residual_mode(args)
+    if getattr(args, "hc_residual_mode", None) is None:
+        args.hc_residual_mode = args.hyper_connection_residual_mode
     args.experimental_attention_variant = "dsv4_hybrid" if args.dsv4_impl == "megatron" else "dsv4"
     if getattr(args, "dsa_indexer_loss_coeff", None) is None:
         args.dsa_indexer_loss_coeff = 0.0
@@ -88,7 +114,7 @@ def normalize_dsv4_args(args: Namespace) -> None:
                 raise ValueError("--dsv4-impl megatron with context_parallel_size > 1 requires --qkv-format thd.")
             args.cp_partition_mode = "contiguous"
             if getattr(args, "sequence_packing_scheduler", None) is None:
-                args.sequence_packing_scheduler = "external"
+                args.external_sequence_packing = True
 
 
 def _validate_impl(args: Namespace) -> None:

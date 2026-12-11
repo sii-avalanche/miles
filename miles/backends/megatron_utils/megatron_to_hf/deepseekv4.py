@@ -6,15 +6,25 @@ import torch
 
 
 _PENDING_ALPHAS: dict[str, dict[str, torch.Tensor]] = {}
+_IDENTITY_HC_CACHE: dict[tuple[int, str | None], bool] = {}
 
 
 def reset_deepseekv4_conversion_state() -> None:
-    """Clear buffered hyper-connection alpha segments before a new export/sync pass."""
+    """Clear buffered hyper-connection alpha segments and cached config state."""
     _PENDING_ALPHAS.clear()
+    _IDENTITY_HC_CACHE.clear()
+
+
+def assert_deepseekv4_conversion_complete() -> None:
+    """Assert no partial hyper-connection alpha segments remain buffered after a full export."""
+    assert not _PENDING_ALPHAS, (
+        "Incomplete DeepSeek-V4 hyper-connection alpha parameters at end of export: "
+        f"{ {k: sorted(v.keys()) for k, v in _PENDING_ALPHAS.items()} }"
+    )
 
 
 def _is_identity_hc(args) -> bool:
-    for attr in ("hc_residual_mode", "hyper_connection_residual_mode"):
+    for attr in ("hyper_connection_residual_mode", "hc_residual_mode"):
         mode = getattr(args, attr, None)
         if mode is not None:
             return mode == "identity"
@@ -22,10 +32,17 @@ def _is_identity_hc(args) -> bool:
     if hf_config is not None and getattr(hf_config, "hc_residual_mode", None) is not None:
         return hf_config.hc_residual_mode == "identity"
     hf_ckpt = getattr(args, "hf_checkpoint", None)
+    cache_key = (id(args), hf_ckpt if isinstance(hf_ckpt, str) else None)
+    cached = _IDENTITY_HC_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    result = False
     if isinstance(hf_ckpt, str) and os.path.isfile(os.path.join(hf_ckpt, "config.json")):
         with open(os.path.join(hf_ckpt, "config.json"), encoding="utf-8") as f:
-            return json.load(f).get("hc_residual_mode") == "identity"
-    return False
+            cfg = json.load(f)
+        result = (cfg.get("hc_residual_mode") or cfg.get("hyper_connection_residual_mode")) == "identity"
+    _IDENTITY_HC_CACHE[cache_key] = result
+    return result
 
 
 def _packed_alphas(name: str, param, *, identity_hc: bool = False):

@@ -10,8 +10,8 @@ from miles.utils.replay_base import indexer_replay_manager
 
 def _canonical_sort_topk(indices: torch.Tensor) -> torch.Tensor:
     sentinel = torch.iinfo(indices.dtype).max
-    sort_key = torch.where(indices == -1, sentinel, indices)
-    return indices.gather(-1, sort_key.argsort(dim=-1))
+    sort_key = torch.where(indices < 0, sentinel, indices)
+    return indices.gather(-1, torch.argsort(sort_key, dim=-1, stable=True))
 
 
 def install_csa_replay(models, ratios) -> None:
