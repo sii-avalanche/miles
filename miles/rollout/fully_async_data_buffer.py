@@ -12,13 +12,12 @@ import json
 import logging
 import os
 import random
-import sys
 import time
 import uuid
 from abc import ABC, abstractmethod
 from argparse import ArgumentParser, Namespace
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -67,33 +66,37 @@ def add_data_buffer_arguments(parser: ArgumentParser) -> None:
 # =================================== shared ===================================
 
 
-def _resolve_lightweight_monitor_dir(args: Namespace) -> Path | None:
-    """Locate a lightweight monitor sidecar dir on mounted workspace GPFS (zero tensor dumps)."""
+def resolve_rollout_monitor_dir(args: Namespace, recording: Mapping[str, Any] | None = None) -> Path | None:
+    """Locate a lightweight monitor sidecar dir (zero tensor dumps) from explicit config/env."""
     try:
-        candidates: list[Path] = []
-        if env_dir := os.environ.get("AVATRAIN_MONITOR_DIR"):
-            candidates.append(Path(env_dir))
-        for raw in (os.environ.get("PYTHONPATH", "").split(os.pathsep) + list(sys.path)):
-            if not raw:
-                continue
-            p = Path(raw)
-            if "/exp/run/" in p.as_posix() and p.is_dir() and os.access(p, os.W_OK):
-                candidates.append(p / ".rl_monitor")
-                break
-        if run_dir := os.environ.get("RUN_DIR"):
+        raw_dir = (
+            getattr(args, "rollout_monitor_dir", None)
+            or os.environ.get("MILES_MONITOR_DIR")
+            or os.environ.get("AVATRAIN_MONITOR_DIR")
+        )
+        if raw_dir:
+            target = Path(raw_dir)
+        elif run_dir := os.environ.get("RUN_DIR"):
             rp = Path(run_dir)
-            if rp.is_dir() and os.access(rp, os.W_OK):
-                candidates.append(rp / ".rl_monitor")
-        if not candidates:
+            if not (rp.is_dir() and os.access(rp, os.W_OK)):
+                return None
+            target = rp / ".rl_monitor"
+        else:
             return None
-        target = candidates[0]
-        rec_run = ((getattr(args, "avacore_config", None) or {}).get("record") or {}).get("run")
-        if rec_run:
+        rec = (
+            recording
+            if recording is not None
+            else ((getattr(args, "avacore_config", None) or {}).get("record") or {})
+        )
+        if rec_run := rec.get("run"):
             target = target / str(rec_run)
         target.mkdir(parents=True, exist_ok=True)
         return target
     except Exception:
         return None
+
+
+_resolve_lightweight_monitor_dir = resolve_rollout_monitor_dir
 
 
 def first_sample(group: Group) -> Sample:

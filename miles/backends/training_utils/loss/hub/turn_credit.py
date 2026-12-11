@@ -24,27 +24,18 @@ def _normalize_span_lengths(
     mode: str,
     length_ref: float,
 ) -> torch.Tensor:
-    if mode == "none":
+    if mode == "none" or weights.numel() == 0:
         return weights
-    out = weights.clone()
-    n = int(weights.numel())
-    active_list = active.tolist()
-    values = weights.tolist()
-    i = 0
-    while i < n:
-        if not active_list[i] or values[i] == 0.0:
-            i += 1
-            continue
-        val = values[i]
-        j = i + 1
-        while j < n and active_list[j] and values[j] == val:
-            j += 1
-        span_len = j - i
-        if span_len > length_ref:
-            ratio = length_ref / span_len
-            out[i:j] *= ratio if mode == "inv" else math.sqrt(ratio)
-        i = j
-    return out
+    flat_w = weights.reshape(-1)
+    flat_active = active.reshape(-1)
+    effective = torch.where(flat_active, flat_w, torch.zeros_like(flat_w))
+    _, inverse, counts = torch.unique_consecutive(effective, return_inverse=True, return_counts=True)
+    span_lens = counts[inverse]
+    needs_scale = (effective != 0) & (span_lens > length_ref)
+    ratio = length_ref / span_lens.clamp_min(1).to(dtype=flat_w.dtype)
+    scale = ratio if mode == "inv" else torch.sqrt(ratio)
+    out = torch.where(needs_scale, flat_w * scale, flat_w)
+    return out.reshape_as(weights)
 
 
 def shape_turn_weights(

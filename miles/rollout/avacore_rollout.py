@@ -4,7 +4,6 @@ import gc
 import json
 import logging
 import os
-import sys
 import time
 from argparse import Namespace
 from collections.abc import Iterator, Mapping
@@ -29,6 +28,7 @@ from ava_core.store.core import Run
 from ava_core.store.postgres import PostgresBackend
 
 from miles.rollout.avacore_vision import training_images
+from miles.rollout.fully_async_data_buffer import resolve_rollout_monitor_dir
 from miles.ray.rollout.gar import resolve_gar_reward_and_factor
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.generate_utils.rollout_topk_logprobs import (
@@ -113,31 +113,7 @@ class AvaCoreRollout:
         self._latest_weight_version: Any = None
 
     def _init_monitor_dir(self) -> Path | None:
-        try:
-            candidates: list[Path] = []
-            if env_dir := os.environ.get("AVATRAIN_MONITOR_DIR"):
-                candidates.append(Path(env_dir))
-            for raw in (os.environ.get("PYTHONPATH", "").split(os.pathsep) + list(sys.path)):
-                if not raw:
-                    continue
-                p = Path(raw)
-                if "/exp/run/" in p.as_posix() and p.is_dir() and os.access(p, os.W_OK):
-                    candidates.append(p / ".rl_monitor")
-                    break
-            if run_dir := os.environ.get("RUN_DIR"):
-                rp = Path(run_dir)
-                if rp.is_dir() and os.access(rp, os.W_OK):
-                    candidates.append(rp / ".rl_monitor")
-            if not candidates:
-                return None
-            target = candidates[0]
-            rec_run = (self.recording or {}).get("run")
-            if rec_run:
-                target = target / str(rec_run)
-            target.mkdir(parents=True, exist_ok=True)
-            return target
-        except Exception:
-            return None
+        return resolve_rollout_monitor_dir(self.args, self.recording)
 
     def _monitor_sample_meta(self, sample: Sample) -> tuple[str, dict[str, Any]]:
         meta = sample.metadata or {}

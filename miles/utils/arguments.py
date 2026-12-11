@@ -2350,6 +2350,12 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--rollout-monitor-dir",
+                type=str,
+                default=None,
+                help="Optional directory for live rollout status snapshots (defaults to $RUN_DIR/.rl_monitor).",
+            )
+            parser.add_argument(
                 "--skip-weight-checksum",
                 action="store_true",
                 default=False,
