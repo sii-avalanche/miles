@@ -12,6 +12,117 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
+import numpy as np
+
+
+class SparseTopkCandidates:
+    """Memory-compact 2D `[response_length, k]` candidate array storing only generated rows.
+
+    In multi-turn agent trajectories, 85%-93% of `response_length` is non-generated tool/environment
+    observation tokens whose candidate rows are pure padding (`-1` for token IDs, `-inf` for log-probs).
+    Storing a shared `row_map` (`[response_length] int32`, `-1` on non-generated positions, `0..G-1` on
+    generated positions) plus `values` (`[G, k]`) eliminates 85%-93% of Score Centering host RAM and
+    Ray Object Store `/dev/shm` usage while keeping pure NumPy buffers for Ray zero-copy mmap.
+    """
+
+    __slots__ = ("length", "width", "fill_value", "row_map", "values")
+
+    def __init__(
+        self,
+        *,
+        length: int,
+        width: int,
+        fill_value: int | float,
+        row_map: np.ndarray,
+        values: np.ndarray,
+    ) -> None:
+        self.length = int(length)
+        self.width = int(width)
+        self.fill_value = fill_value
+        self.row_map = row_map
+        self.values = values
+
+    @property
+    def ndim(self) -> int:
+        return 2
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.length, self.width)
+
+    @property
+    def dtype(self) -> np.dtype:
+        return self.values.dtype
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.row_map.nbytes + self.values.nbytes)
+
+    def __len__(self) -> int:
+        return self.length
+
+    def to_dense(self) -> np.ndarray:
+        out = np.full((self.length, self.width), self.fill_value, dtype=self.values.dtype)
+        valid = self.row_map >= 0
+        if np.any(valid):
+            out[valid] = self.values[self.row_map[valid]]
+        return out
+
+    def pad_width(self, target_width: int) -> "SparseTopkCandidates":
+        target_width = int(target_width)
+        if target_width < self.width:
+            raise ValueError(f"Cannot shrink SparseTopkCandidates width from {self.width} to {target_width}")
+        if target_width == self.width:
+            return self
+        rows = int(self.values.shape[0])
+        padded = np.full((rows, target_width), self.fill_value, dtype=self.values.dtype)
+        if rows > 0 and self.width > 0:
+            padded[:, : self.width] = self.values
+        return SparseTopkCandidates(
+            length=self.length,
+            width=target_width,
+            fill_value=self.fill_value,
+            row_map=self.row_map,
+            values=padded,
+        )
+
+    def slice_torch(self, indices: Any, *, dtype: Any = None):
+        import torch
+
+        idx_t = torch.as_tensor(indices, dtype=torch.long)
+        rmap_t = torch.as_tensor(self.row_map)[idx_t]
+        val_t = torch.as_tensor(self.values)
+        target_dtype = dtype if dtype is not None else val_t.dtype
+        out = torch.full((idx_t.numel(), self.width), self.fill_value, dtype=target_dtype)
+        valid = rmap_t >= 0
+        if bool(valid.any()):
+            picked = val_t[rmap_t[valid].long()]
+            out[valid] = picked.to(target_dtype) if picked.dtype != target_dtype else picked
+        return out
+
+    def __getitem__(self, item: Any) -> Any:
+        if isinstance(item, slice) and item.step in (None, 1):
+            new_rmap = self.row_map[item]
+            valid = new_rmap >= 0
+            if np.any(valid):
+                min_idx = int(new_rmap[valid].min())
+                max_idx = int(new_rmap[valid].max())
+                if min_idx > 0:
+                    adj_rmap = new_rmap.copy()
+                    adj_rmap[valid] -= min_idx
+                    new_rmap = adj_rmap
+                new_vals = self.values[min_idx : max_idx + 1]
+            else:
+                new_vals = self.values[:0]
+            return SparseTopkCandidates(
+                length=int(new_rmap.shape[0]),
+                width=self.width,
+                fill_value=self.fill_value,
+                row_map=new_rmap,
+                values=new_vals,
+            )
+        return self.to_dense()[item]
+
 
 def validate_rollout_topk_logprobs_args(args: Any) -> None:
     """Reject rollout top-k logprobs settings whose recorded candidates cannot match the sampler."""

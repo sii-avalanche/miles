@@ -104,7 +104,11 @@ def get_rollout_data(
             ]
     if "rollout_routed_experts" in rollout_data:
         rollout_data["rollout_routed_experts"] = [
-            torch.from_numpy(resolve_routed_experts(r, len(tokens) - 1, args.num_layers, args.moe_router_topk))
+            torch.from_numpy(
+                resolve_routed_experts(
+                    r, len(tokens) - 1, args.num_layers, args.moe_router_topk, keep_compact=True
+                )
+            )
             for r, tokens in zip(rollout_data["rollout_routed_experts"], rollout_data["tokens"], strict=True)
         ]
     if "rollout_indexer_topk" in rollout_data:

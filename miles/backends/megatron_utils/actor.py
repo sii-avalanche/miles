@@ -203,6 +203,16 @@ class MegatronTrainRayActor(TrainRayActor):
             dict(no_load_optim=False, no_load_rng=False, finetune=False) if recv_ckpt_src_rank is not None else {}
         )
         self.model, self.optimizer, self.opt_param_scheduler = build_model_and_optimizer(args, role=role)
+        if (
+            role != "critic"
+            and getattr(args, "use_rollout_indexer_replay", False)
+            and getattr(args, "dsv4_impl", None) == "megatron"
+            and getattr(args, "compress_ratios", None) is not None
+            and getattr(args, "qkv_format", None) == "thd"
+        ):
+            from miles_plugins.models.deepseek_v4.indexer_replay import install_csa_replay
+
+            install_csa_replay(self.model, args.compress_ratios)
         self._post_init_random_state = RandomState.capture()
 
         parallel_state = get_parallel_state()
@@ -625,7 +635,7 @@ class MegatronTrainRayActor(TrainRayActor):
             )
         )
 
-        compute_advantages_and_returns(self.args, rollout_data)
+        compute_advantages_and_returns(self.args, rollout_data, rollout_id=rollout_id)
 
         self.args.loss_type = "value_loss"
         train_step_outcome: TrainStepOutcome = train(
@@ -674,6 +684,11 @@ class MegatronTrainRayActor(TrainRayActor):
 
         for m in all_replay_managers:
             if self._use_rollout_replay(m):
+                if m.name == "indexer" and "rollout_indexer_refs" in rollout_data:
+                    from miles.backends.training_utils.replay.indexer_store import fill_local_indexer
+
+                    fill_local_indexer(self.args, self.model, data_iterator, num_microbatches, rollout_data, m)
+                    continue
                 fill_replay_data(
                     args=self.args,
                     models=self.model,
@@ -750,7 +765,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
                 # Calculate adv and returns. Need to performed before training (instead of on the fly),
                 # because we may need normalize the whole rollout.
-                compute_advantages_and_returns(self.args, rollout_data)
+                compute_advantages_and_returns(self.args, rollout_data, rollout_id=rollout_id)
                 log_train_advantage_computation_event(rollout_data)
 
             if self.rollout_data_postprocess is not None:
@@ -761,6 +776,7 @@ class MegatronTrainRayActor(TrainRayActor):
             # Train
             num_rollouts = get_num_rollouts(self.args, rollout_data, num_optimizer_steps)
             self._set_replay_stage("replay_backward")
+            clear_memory()
             with timer("actor_train"):
                 train_step_outcome = train(
                     rollout_id,
@@ -914,6 +930,7 @@ class MegatronTrainRayActor(TrainRayActor):
         with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
             print_memory("before update_weights")
             self.weight_updater.update_weights()
+            clear_memory()
             print_memory("after update_weights")
 
             if self.args.ci_test and not is_lora_enabled(self.args):

@@ -19,12 +19,16 @@ from miles.backends.training_utils.loss.hub.score_centering import (
     selected_log_probs_and_entropy,
 )
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.rollout_topk_logprobs import SparseTopkCandidates
 from miles.utils.types import RolloutBatch
 
 
 def _candidate_ids(batch: RolloutBatch, sample: int, indices: torch.Tensor) -> torch.Tensor:
     if batch.get("rollout_topk_token_ids") is not None:
-        return torch.as_tensor(batch["rollout_topk_token_ids"][sample])[indices].long()
+        raw_ids = batch["rollout_topk_token_ids"][sample]
+        if isinstance(raw_ids, SparseTopkCandidates):
+            return raw_ids.slice_torch(indices, dtype=torch.long)
+        return torch.as_tensor(raw_ids)[indices].long()
     lengths = torch.as_tensor(batch["rollout_topk_lengths"][sample])[indices]
     offsets = torch.as_tensor(batch["rollout_sampling_mask_offsets"][sample])[indices]
     support = torch.as_tensor(batch["rollout_sampling_mask_ids"][sample])
@@ -37,6 +41,8 @@ def _candidate_ids(batch: RolloutBatch, sample: int, indices: torch.Tensor) -> t
 
 
 def _candidate_log_probs(args: Namespace, batch: RolloutBatch, logits: torch.Tensor) -> dict[str, list[torch.Tensor]]:
+    if (cached := batch.pop("_chunked_lm_head_cache", None)) is not None:
+        return cached
     parallel = get_parallel_state()
     result = {"selected": []}
     if args.use_kl_loss:
@@ -107,7 +113,12 @@ def _local_candidates(args: Namespace, batch: RolloutBatch, key: str, device: to
             indices = slice_log_prob_with_cp(torch.arange(response), total, response, args.qkv_format, maximum)
             value = _candidate_ids(batch, i, indices)
         else:
-            value = slice_log_prob_with_cp(torch.as_tensor(batch[key][i]), total, response, args.qkv_format, maximum)
+            raw_val = batch[key][i]
+            if isinstance(raw_val, SparseTopkCandidates):
+                indices = slice_log_prob_with_cp(torch.arange(response), total, response, args.qkv_format, maximum)
+                value = raw_val.slice_torch(indices)
+            else:
+                value = slice_log_prob_with_cp(torch.as_tensor(raw_val), total, response, args.qkv_format, maximum)
         values.append(value.to(device))
     return torch.cat(values)
 
@@ -214,6 +225,7 @@ def score_centering_loss_function(
             tis_clip=args.score_centering_tis_clip,
             mis_low=args.score_centering_mis_low,
             mis_high=args.score_centering_mis_high,
+            state_kl_mask_threshold=getattr(args, "score_centering_state_kl_mask_threshold", None),
         ),
     )
     pg_loss = sum_of_sample_mean(token_loss)
@@ -228,7 +240,37 @@ def score_centering_loss_function(
     log["sc_state_kl_masked"] = sum_of_sample_mean(state_masked.to(state_kl.dtype)).detach()
     log.update(loss=loss.detach(), pg_loss=pg_loss.detach())
     train_log_probs = torch.where(active, selected[:, 0].detach(), 0.0)
-    log["train_rollout_logprob_abs_diff"] = sum_of_sample_mean((train_log_probs - rollout).abs()).detach()
+    abs_diff = (train_log_probs - rollout).abs()
+    log["train_rollout_logprob_abs_diff"] = sum_of_sample_mean(abs_diff).detach()
+    if torch.distributed.is_initialized() and torch.distributed.get_rank() == 0:
+        try:
+            resp_lens = batch.get("response_lengths")
+            if resp_lens is not None:
+                lines = []
+                offset = 0
+                for si, rl in enumerate(resp_lens):
+                    rl = int(rl)
+                    sl_act = active[offset : offset + rl]
+                    sl_diff = abs_diff[offset : offset + rl]
+                    sl_lp = rollout[offset : offset + rl]
+                    offset += rl
+                    if not sl_act.any():
+                        continue
+                    v_diff = sl_diff[sl_act]
+                    v_lp = sl_lp[sl_act]
+                    b_str = []
+                    for lo, hi in ((0, 128), (128, 512), (512, 2048), (2048, 999999)):
+                        sub_a = sl_act[lo:hi]
+                        if sub_a.any():
+                            b_str.append(f"[{lo}:{hi}]={sl_diff[lo:hi][sub_a].mean().item():.4f}(lp={sl_lp[lo:hi][sub_a].mean().item():.2f})")
+                    lines.append(
+                        f"sample={si} len={rl} mean_diff={v_diff.mean().item():.4f} max_diff={v_diff.max().item():.4f} "
+                        f"mean_lp={v_lp.mean().item():.3f} | " + " ".join(b_str)
+                    )
+                with open("/root/AvaTrain/exp/run/n266_tb41_step535_1m_miniswe_512g_20261204/fsdp_replay_test/logprob_diff_diag.txt", "a") as _df:
+                    _df.write("\n".join(lines) + "\n---\n")
+        except Exception:
+            pass
     # Match the policy-loss diagnostic: sampled-token k3 estimate of KL(rollout || train).
     rollout_train_kl = compute_approx_kl(rollout, train_log_probs, kl_loss_type="low_var_kl")
     rollout_train_kl = torch.where(

@@ -1,14 +1,19 @@
 import logging
+import os
 from typing import Any
 
+import numpy as np
 import torch
 
+from miles.ray.rollout.gar import redistribute_group_advantages_gar
 from miles.rollout.generate_utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sample
 from miles.utils import object_store
 from miles.utils.dp_schedule import build_dp_schedule, has_full_schedule_config
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.object_store import ValueSpec
+from miles.utils.rollout_topk_logprobs import SparseTopkCandidates
 from miles.utils.routed_experts import resolve_routed_experts
+from miles.utils.sample_replay_spool import materialize_samples_replay_batch
 from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
 from miles.utils.timer import Timer
 from miles.utils.types import Sample
@@ -47,6 +52,7 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "prompt": ValueSpec(codec="msgpack_ragged"),
     "metadata": ValueSpec(codec="msgpack_ragged"),
     "weight_versions": ValueSpec(codec="msgpack_ragged"),
+    "rollout_indexer_refs": ValueSpec(codec="msgpack_ragged"),
     "raw_reward": ValueSpec(codec="auto"),
     "total_lengths": ValueSpec(codec="auto"),
     "dynamic_global_batch_size": ValueSpec(codec="auto"),
@@ -88,8 +94,12 @@ def convert_samples_to_train_data(
     assert len(raw_rewards) == len(samples)
     assert len(rewards) == len(samples)
 
+    use_ray_zero_copy = getattr(args, "object_store_backend", "ray") == "ray"
+
     train_data = {
-        "tokens": [sample.tokens for sample in samples],
+        "tokens": [
+            np.asarray(sample.tokens, dtype=np.int32) if use_ray_zero_copy else sample.tokens for sample in samples
+        ],
         "response_lengths": [sample.response_length for sample in samples],
         # some reward model, e.g. remote rm, may return multiple rewards,
         # we could use key to select the reward.
@@ -118,11 +128,15 @@ def convert_samples_to_train_data(
         if max_response_len is not None and sample.response_length > max_response_len:
             loss_mask = loss_mask[:max_response_len] + [0] * (sample.response_length - max_response_len)
         loss_masks.append(loss_mask)
-    train_data["loss_masks"] = loss_masks
-    if any(s.turn_advantage_offsets is not None for s in samples):
-        train_data["turn_advantage_weights"] = [_turn_weights(sample) for sample in samples]
-
     train_data["rollout_mask_sums"] = _compute_rollout_mask_sums(train_data["rollout_ids"], loss_masks)
+    train_data["loss_masks"] = (
+        [np.asarray(m, dtype=np.int32) for m in loss_masks] if use_ray_zero_copy else loss_masks
+    )
+    if any(s.turn_advantage_offsets is not None for s in samples):
+        train_data["turn_advantage_weights"] = [
+            np.asarray(_turn_weights(sample), dtype=np.float32) if use_ray_zero_copy else _turn_weights(sample)
+            for sample in samples
+        ]
 
     # overwriting the raw reward
     if samples[0].metadata and "raw_reward" in samples[0].metadata:
@@ -134,21 +148,85 @@ def convert_samples_to_train_data(
 
     # Add rollout log probabilities for off-policy correction
     if samples[0].rollout_log_probs is not None:
-        train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
+        train_data["rollout_log_probs"] = [
+            np.asarray(sample.rollout_log_probs, dtype=np.float32) if use_ray_zero_copy else sample.rollout_log_probs
+            for sample in samples
+        ]
+
+    # Materialize any per-sample GPFS spooled R3 & Score Centering arrays in parallel and immediately unlink spool files
+    r3_batch, sc_ids_batch, sc_lps_batch = materialize_samples_replay_batch(samples, unlink=True)
 
     if k := args.rollout_top_logprobs_num:
-        for sample in samples:
-            for field in ("rollout_topk_token_ids", "rollout_topk_log_probs", "rollout_log_probs"):
-                if getattr(sample, field) is None:
+        for idx_s, sample in enumerate(samples):
+            for field_name, val_s in (
+                ("rollout_topk_token_ids", sc_ids_batch[idx_s]),
+                ("rollout_topk_log_probs", sc_lps_batch[idx_s]),
+                ("rollout_log_probs", sample.rollout_log_probs),
+            ):
+                if val_s is None:
                     raise ValueError(
-                        f"Rollout top-k logprobs collection requires {field}; "
+                        f"Rollout top-k logprobs collection requires {field_name}; "
                         f"sample_index={sample.index}. Custom rollout producers must record probabilities during generation."
                     )
+        batch_width = max((int(sc_lps.shape[1]) for sc_lps in sc_lps_batch), default=k)
+        if any(int(sc_ids.shape[1]) != batch_width for sc_ids in sc_ids_batch):
+            sc_ids_batch = [
+                sc_ids.pad_width(batch_width)
+                if isinstance(sc_ids, SparseTopkCandidates)
+                else (
+                    sc_ids
+                    if int(sc_ids.shape[1]) == batch_width
+                    else np.pad(
+                        np.asarray(sc_ids),
+                        ((0, 0), (0, batch_width - int(sc_ids.shape[1]))),
+                        constant_values=-1,
+                    )
+                )
+                for sc_ids in sc_ids_batch
+            ]
+            sc_lps_batch = [
+                sc_lps.pad_width(batch_width)
+                if isinstance(sc_lps, SparseTopkCandidates)
+                else (
+                    sc_lps
+                    if int(sc_lps.shape[1]) == batch_width
+                    else np.pad(
+                        np.asarray(sc_lps),
+                        ((0, 0), (0, batch_width - int(sc_lps.shape[1]))),
+                        constant_values=-np.inf,
+                    )
+                )
+                for sc_lps in sc_lps_batch
+            ]
         if args.ci_test:
-            for sample in samples:
-                validate_rollout_topk_logprobs_sample(sample, k)
-        train_data["rollout_topk_token_ids"] = [sample.rollout_topk_token_ids for sample in samples]
-        train_data["rollout_topk_log_probs"] = [sample.rollout_topk_log_probs for sample in samples]
+            from dataclasses import replace as _dc_replace
+
+            expected_k = batch_width if getattr(args, "rollout_sampling_logprobs_mode", "selected") == "support" else k
+            for idx_s, sample in enumerate(samples):
+                validate_rollout_topk_logprobs_sample(
+                    _dc_replace(
+                        sample,
+                        rollout_topk_token_ids=sc_ids_batch[idx_s],
+                        rollout_topk_log_probs=sc_lps_batch[idx_s],
+                    ),
+                    expected_k,
+                )
+        train_data["rollout_topk_token_ids"] = [
+            (
+                sc_ids
+                if use_ray_zero_copy or not isinstance(sc_ids, SparseTopkCandidates)
+                else sc_ids.to_dense()
+            )
+            for sc_ids in sc_ids_batch
+        ]
+        train_data["rollout_topk_log_probs"] = [
+            (
+                sc_lps
+                if use_ray_zero_copy or not isinstance(sc_lps, SparseTopkCandidates)
+                else sc_lps.to_dense()
+            )
+            for sc_lps in sc_lps_batch
+        ]
 
     has_sampling_mask = any(sample.rollout_sampling_mask is not None for sample in samples)
     if has_sampling_mask:
@@ -163,20 +241,26 @@ def convert_samples_to_train_data(
                 )
             ids, offsets = sample.rollout_sampling_mask._as_tensors()
 
-            sampling_mask_ids.append(ids)
-            sampling_mask_offsets.append(offsets)
+            sampling_mask_ids.append(ids.numpy() if use_ray_zero_copy else ids)
+            sampling_mask_offsets.append(offsets.numpy() if use_ray_zero_copy else offsets)
 
         train_data["rollout_sampling_mask_ids"] = sampling_mask_ids
         train_data["rollout_sampling_mask_offsets"] = sampling_mask_offsets
         if k and args.loss_type == "score_centering" and args.rollout_sampling_logprobs_mode == "support":
-            _compact_candidate_ids(train_data)
+            _compact_candidate_ids(train_data, use_ray_zero_copy=use_ray_zero_copy)
 
-    if samples[0].rollout_routed_experts is not None:
+    if r3_batch[0] is not None:
+        if any(r is None for r in r3_batch):
+            raise ValueError("Inconsistent batch: some samples carry rollout_routed_experts while others do not.")
         train_data["rollout_routed_experts"] = [
             resolve_routed_experts(
-                sample.rollout_routed_experts, len(sample.tokens) - 1, args.num_layers, args.moe_router_topk
+                r3_val,
+                len(sample.tokens) - 1,
+                args.num_layers,
+                args.moe_router_topk,
+                keep_compact=use_ray_zero_copy,
             )
-            for sample in samples
+            for sample, r3_val in zip(samples, r3_batch, strict=True)
         ]
     elif getattr(args, "use_rollout_routing_replay", False):
         raise ValueError(
@@ -184,12 +268,44 @@ def convert_samples_to_train_data(
             "rollout_routed_experts: the engine response meta_info lacked 'routed_experts'."
         )
 
-    if samples[0].rollout_indexer_topk is not None:
+    if getattr(samples[0], "rollout_indexer_refs", None) is not None:
+        if any(getattr(s, "rollout_indexer_refs", None) is None for s in samples):
+            raise ValueError("Inconsistent batch: some samples carry rollout_indexer_refs while others do not.")
+        train_data["rollout_indexer_refs"] = [sample.rollout_indexer_refs for sample in samples]
+    elif samples[0].rollout_indexer_topk is not None:
+        replay_dir = os.environ.get("SGLANG_INDEXER_REPLAY_DIR", "").strip()
+        max_sample_mb = int(os.environ.get("MILES_MAX_INLINE_INDEXER_TOPK_MB", "512"))
+        max_batch_mb = int(os.environ.get("MILES_MAX_INLINE_INDEXER_TOPK_BATCH_MB", "2048"))
+        if replay_dir:
+            raise RuntimeError(
+                f"SGLANG_INDEXER_REPLAY_DIR={replay_dir!r} is set, but rollout samples carry inline "
+                "rollout_indexer_topk arrays instead of rollout_indexer_refs manifests. Refusing to serialize "
+                "large inline indexer tensors into Ray Object Store."
+            )
+        total_bytes = 0
+        for idx, sample in enumerate(samples):
+            arr = sample.rollout_indexer_topk
+            nbytes = int(arr.nbytes) if hasattr(arr, "nbytes") else int(arr.numel() * arr.element_size())
+            total_bytes += nbytes
+            if max_sample_mb > 0 and nbytes > max_sample_mb * 1024 * 1024:
+                raise RuntimeError(
+                    f"Sample {idx} inline rollout_indexer_topk is {nbytes / (1024 ** 2):.1f} MiB "
+                    f"(len(tokens)={len(sample.tokens)}), exceeding MILES_MAX_INLINE_INDEXER_TOPK_MB={max_sample_mb}. "
+                    "Configure SGLANG_INDEXER_REPLAY_DIR on shared GPFS so indexer selections are passed as "
+                    "lightweight rollout_indexer_refs manifests instead of Ray Object Store payloads "
+                    "(or raise MILES_MAX_INLINE_INDEXER_TOPK_MB if intentional)."
+                )
+        if max_batch_mb > 0 and total_bytes > max_batch_mb * 1024 * 1024:
+            raise RuntimeError(
+                f"Batch inline rollout_indexer_topk totals {total_bytes / (1024 ** 2):.1f} MiB across "
+                f"{len(samples)} samples, exceeding MILES_MAX_INLINE_INDEXER_TOPK_BATCH_MB={max_batch_mb}. "
+                "Configure SGLANG_INDEXER_REPLAY_DIR on shared GPFS to avoid Ray Object Store / Host RAM OOM."
+            )
         train_data["rollout_indexer_topk"] = [sample.rollout_indexer_topk for sample in samples]
     elif getattr(args, "use_rollout_indexer_replay", False):
         raise ValueError(
-            "--use-rollout-indexer-replay is set but the rollout samples carry no "
-            "rollout_indexer_topk: the engine response meta_info lacked 'indexer_topk'."
+            "--use-rollout-indexer-replay is set but the rollout samples carry neither "
+            "rollout_indexer_refs nor rollout_indexer_topk: the engine response meta_info lacked 'indexer_topk'."
         )
 
     if samples[0].train_metadata is not None:
@@ -218,18 +334,60 @@ def convert_samples_to_train_data(
     return train_data
 
 
-def _compact_candidate_ids(data: dict) -> None:
-    """Share ordered support IDs in training batches; preserve other producer layouts."""
+def _compact_candidate_ids(data: dict, *, use_ray_zero_copy: bool = False) -> None:
+    """Share ordered support IDs in training batches; preserve other producer layouts.
+
+    Operates directly on `SparseTopkCandidates` `[G, W]` rows without materializing
+    full `[response_length, W]` dense arrays across 500K-1M multi-turn trajectories.
+    """
     lengths = []
-    for dense, logps, support, offsets in zip(
+    for raw_ids, raw_lps, support, offsets in zip(
         data["rollout_topk_token_ids"],
         data["rollout_topk_log_probs"],
         data["rollout_sampling_mask_ids"],
         data["rollout_sampling_mask_offsets"],
         strict=True,
     ):
+        support_t, offsets_t = torch.as_tensor(support), torch.as_tensor(offsets)
+        if (
+            isinstance(raw_ids, SparseTopkCandidates)
+            and isinstance(raw_lps, SparseTopkCandidates)
+            and raw_ids.fill_value == -1
+            and np.isneginf(raw_lps.fill_value)
+            and raw_ids.shape == raw_lps.shape
+            and raw_ids.length == offsets_t.numel() - 1
+            and np.array_equal(raw_ids.row_map, raw_lps.row_map)
+        ):
+            resp_len, width = raw_ids.length, raw_ids.width
+            count = torch.zeros(resp_len, dtype=torch.int32)
+            gen_pos_np = np.flatnonzero(raw_ids.row_map >= 0)
+            if gen_pos_np.size > 0:
+                rmap_gen = raw_ids.row_map[gen_pos_np]
+                ids_g = torch.as_tensor(raw_ids.values[rmap_gen])
+                lps_g = torch.as_tensor(raw_lps.values[rmap_gen])
+                gen_pos_t = torch.as_tensor(gen_pos_np, dtype=torch.long)
+                valid_g = ids_g >= 0
+                count_g = valid_g.sum(-1, dtype=torch.int32)
+                columns = torch.arange(width)
+                prefix_g = columns < count_g[:, None]
+                if not torch.equal(valid_g, prefix_g) or not (ids_g[~prefix_g] == -1).all():
+                    return
+                mask_diffs_g = offsets_t[gen_pos_t + 1] - offsets_t[gen_pos_t]
+                if not (count_g[count_g > 0] == mask_diffs_g[count_g > 0]).all():
+                    return
+                positions_g = offsets_t[gen_pos_t, None] + columns
+                if not torch.equal(ids_g[prefix_g], support_t[positions_g[prefix_g]]):
+                    return
+                if not torch.isneginf(lps_g[count_g == 0]).all():
+                    return
+                count[gen_pos_t] = count_g
+            lengths.append(count.numpy() if use_ray_zero_copy else count)
+            continue
+
+        dense = raw_ids.to_dense() if isinstance(raw_ids, SparseTopkCandidates) else raw_ids
+        logps = raw_lps.to_dense() if isinstance(raw_lps, SparseTopkCandidates) else raw_lps
         dense, logps = torch.as_tensor(dense), torch.as_tensor(logps)
-        if dense.ndim != 2 or dense.shape != logps.shape or dense.size(0) != offsets.numel() - 1:
+        if dense.ndim != 2 or dense.shape != logps.shape or dense.size(0) != offsets_t.numel() - 1:
             return
         valid = dense >= 0
         count = valid.sum(-1, dtype=torch.int32)
@@ -237,14 +395,14 @@ def _compact_candidate_ids(data: dict) -> None:
         prefix = columns < count[:, None]
         if not torch.equal(valid, prefix) or not (dense[~prefix] == -1).all():
             return
-        if not (count[count > 0] == offsets.diff()[count > 0]).all():
+        if not (count[count > 0] == offsets_t.diff()[count > 0]).all():
             return
-        positions = offsets[:-1, None] + columns
-        if not torch.equal(dense[prefix], support[positions[prefix]]):
+        positions = offsets_t[:-1, None] + columns
+        if not torch.equal(dense[prefix], support_t[positions[prefix]]):
             return
         if not torch.isneginf(logps[count == 0]).all():
             return
-        lengths.append(count)
+        lengths.append(count.numpy() if use_ray_zero_copy else count)
     data["rollout_topk_lengths"] = lengths
     del data["rollout_topk_token_ids"]
 
@@ -294,6 +452,18 @@ def _reward_group_segments(args: Any, samples: list[Sample], prompt_group_sizes:
     return [list(range(len(samples)))]
 
 
+def _extract_gar_quality_factor(sample: Sample) -> float | None:
+    meta = sample.metadata if isinstance(sample.metadata, dict) else None
+    if not meta:
+        return None
+    factor = meta.get("gar_quality_factor")
+    if factor is None and isinstance(meta.get("audit"), dict):
+        factor = meta["audit"].get("gar_quality_factor")
+    if isinstance(factor, (int, float)) and not isinstance(factor, bool):
+        return float(factor)
+    return None
+
+
 def _normalize_rewards_by_rollout(
     args: Any,
     samples: list[Sample],
@@ -339,6 +509,19 @@ def _normalize_rewards_by_rollout(
             rollout_std = rollout_rewards.std()
             if rollout_std > 0:
                 normalized_rollout_rewards = normalized_rollout_rewards / (rollout_std + 1e-6)
+
+        if getattr(args, "use_gar_redistribution", False):
+            quality_factors = [
+                _extract_gar_quality_factor(samples[rollout_segments[0]])
+                for _, rollout_segments in rollout_segment_groups
+            ]
+            normalized_rollout_rewards = redistribute_group_advantages_gar(
+                normalized_rollout_rewards,
+                quality_factors,
+                factor_min=getattr(args, "gar_factor_min", 0.25),
+                factor_max=getattr(args, "gar_factor_max", 2.0),
+                max_scale_lambda=getattr(args, "gar_max_scale_lambda", None),
+            )
 
         for (_, rollout_segments), normalized_reward in zip(
             rollout_segment_groups, normalized_rollout_rewards.tolist(), strict=True
@@ -471,6 +654,7 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "rollout_sampling_mask_offsets",
             "rollout_routed_experts",
             "rollout_indexer_topk",
+            "rollout_indexer_refs",
             "prompt",
             "teacher_log_probs",
             "turn_advantage_weights",

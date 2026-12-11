@@ -14,6 +14,10 @@ import torch
 from megatron.core import mpu
 from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.distributed import finalize_model_grads
+try:
+    from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel as megatron_FSDP
+except ImportError:
+    megatron_FSDP = ()
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt import GPTModel
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
@@ -253,8 +257,8 @@ def enable_forward_pre_hook(model_chunks: Sequence[DDP]) -> None:
         model_chunks (Sequence[DDP]): Sequence of DDP modules to enable hooks on.
     """
     for model_chunk in model_chunks:
-        assert isinstance(model_chunk, DDP)
-        model_chunk.enable_forward_pre_hook()
+        if isinstance(model_chunk, DDP):
+            model_chunk.enable_forward_pre_hook()
 
 
 def disable_forward_pre_hook(model_chunks: Sequence[DDP], param_sync: bool = True) -> None:
@@ -265,12 +269,14 @@ def disable_forward_pre_hook(model_chunks: Sequence[DDP], param_sync: bool = Tru
         param_sync (bool): Whether to synchronize parameters when disabling.
     """
     for model_chunk in model_chunks:
-        assert isinstance(model_chunk, DDP)
-        model_chunk.disable_forward_pre_hook(param_sync=param_sync)
+        if isinstance(model_chunk, DDP):
+            model_chunk.disable_forward_pre_hook(param_sync=param_sync)
 
 
 def should_disable_forward_pre_hook(args: Namespace) -> bool:
     """Block forward pre-hook for certain configurations."""
+    if getattr(args, "use_megatron_fsdp", False):
+        return False
     return args.use_distributed_optimizer and args.overlap_param_gather
 
 
@@ -358,6 +364,27 @@ def forward_only(
 
             set_tokens_per_adapter_slot(model, batch["adapter_token_counts"])
 
+        from miles.backends.training_utils.loss.hub.chunked_lm_head import (
+            chunked_forward_only_output_processor,
+            should_use_chunked_lm_head_forward_only,
+        )
+
+        use_chunked_fwd = should_use_chunked_lm_head_forward_only(
+            args, f, is_pp_last_stage=mpu.is_pipeline_last_stage()
+        )
+        fwd_proc_ctx: dict | None = None
+        if use_chunked_fwd:
+            fwd_proc_ctx = dict(
+                args=args,
+                unconcat_tokens=unconcat_tokens,
+                total_lengths=total_lengths,
+                response_lengths=response_lengths,
+                with_entropy=args.use_rollout_entropy,
+                max_seq_lens=batch.get("max_seq_lens", None),
+                rollout_sampling_mask=rollout_sampling_mask,
+                fp32_output=fp32_output,
+            )
+
         output_tensor = model(
             input_ids=tokens,
             position_ids=None,
@@ -368,7 +395,18 @@ def forward_only(
             **(filter_keys(batch, ["witness_ids"]) if args.enable_witness else {}),
             **(batch["multimodal_train_inputs"] if batch["multimodal_train_inputs"] is not None else {}),
             fp32_output=fp32_output,
+            **(
+                {
+                    "output_processor": chunked_forward_only_output_processor,
+                    "output_processor_context": fwd_proc_ctx,
+                }
+                if use_chunked_fwd
+                else {}
+            ),
         )
+
+        if use_chunked_fwd:
+            return output_tensor, lambda _out, non_loss_data=True, _ctx=fwd_proc_ctx: _ctx.pop("result")
 
         callback_kwargs = dict(
             args=args,
@@ -532,9 +570,26 @@ def run_forward_backward_pass(
             if (x := batch["multimodal_train_inputs"]) is not None:
                 forward_kwargs.update(x)
 
-            output_tensor = model(
-                **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
+            from miles.backends.training_utils.loss.hub.chunked_lm_head import (
+                chunked_train_output_processor,
+                should_use_chunked_lm_head_train,
             )
+
+            fp32_out = args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
+            if should_use_chunked_lm_head_train(
+                args,
+                batch,
+                is_pp_last_stage=mpu.is_pipeline_last_stage(),
+                return_schedule_plan=return_schedule_plan,
+            ):
+                forward_kwargs["output_processor"] = chunked_train_output_processor
+                forward_kwargs["output_processor_context"] = {
+                    "args": args,
+                    "batch": batch,
+                    "fp32_output": fp32_out,
+                }
+
+            output_tensor = model(**forward_kwargs, fp32_output=fp32_out)
 
         for m, old_stage in zip(all_replay_managers, old_stages, strict=True):
             m.stage = old_stage
@@ -720,13 +775,13 @@ def setup_train_iteration_config(args, model, optimizer, disable_optimizer):
     config = get_model_config(model[0])
     config.grad_scale_func = None if disable_optimizer else optimizer.scale_loss
     config.timers = None
-    if isinstance(model[0], DDP) and args.overlap_grad_reduce:
+    if (isinstance(model[0], (DDP, megatron_FSDP)) or getattr(args, "use_megatron_fsdp", False)) and args.overlap_grad_reduce:
         no_sync_funcs = [model_chunk.no_sync for model_chunk in model]
         config.no_sync_func = no_sync_funcs[0] if len(model) == 1 else no_sync_funcs
-        if args.align_grad_reduce:
+        if args.align_grad_reduce and hasattr(model[0], "start_grad_sync"):
             grad_sync_funcs = [model_chunk.start_grad_sync for model_chunk in model]
             config.grad_sync_func = grad_sync_funcs[0] if len(model) == 1 else grad_sync_funcs
-    if args.overlap_param_gather and args.align_param_gather:
+    if args.overlap_param_gather and args.align_param_gather and hasattr(model[0], "start_param_sync"):
         param_sync_funcs = [model_chunk.start_param_sync for model_chunk in model]
         config.param_sync_func = param_sync_funcs[0] if len(model) == 1 else param_sync_funcs
     config.finalize_model_grads_func = finalize_model_grads_with_empty_cache
@@ -912,7 +967,7 @@ def train(
 
     # Close out pre-hooks if using distributed optimizer and overlapped param gather.
     if pre_hook_enabled:
-        disable_forward_pre_hook(model)
+        disable_forward_pre_hook(model, param_sync=not getattr(args, "use_megatron_fsdp", False))
 
     return train_step_outcome
 
@@ -943,7 +998,11 @@ def save(
     if args.ci_test and args.ci_save_model_hash:
         hashes = compute_model_hashes_by_layer(model)
     if should_disable_forward_pre_hook(args):
-        disable_forward_pre_hook(model)
+        disable_forward_pre_hook(model, param_sync=not getattr(args, "use_megatron_fsdp", False))
+    if getattr(args, "use_megatron_fsdp", False):
+        from miles.backends.megatron_utils.named_weights import _ensure_fsdp_distributed_params
+
+        _ensure_fsdp_distributed_params(model)
 
     if is_lora_model(model):
         save_checkpoint_with_lora(iteration, model, optimizer, opt_param_scheduler, publisher=snapshot_publisher)

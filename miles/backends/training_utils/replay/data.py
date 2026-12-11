@@ -80,7 +80,7 @@ def fill_replay_data(
 
         # Pad replay data to align with the token batch's final token. The padded token is masked from loss.
         # TODO: fuse this padding with the following slice_with_cp to reduce memory copy.
-        replay_data = [pad_func(r, 1) for r in replay_data]
+        replay_data = [pad_func(r.to(torch.int32) if r.dtype == torch.uint8 else r, 1) for r in replay_data]
         # TODO: maybe extract a common process function for here and get_batch?
 
         cp_size = parallel_state.cp.size

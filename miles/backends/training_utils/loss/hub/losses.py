@@ -117,17 +117,20 @@ def policy_loss_function(
     calculate_entropy = args.entropy_coef != 0 or args.observe_training_entropy
     rollout_sampling_mask = get_rollout_sampling_masks(batch) if args.use_sampling_support_replay else None
 
-    log_probs_and_entropy = get_log_probs_and_entropy(
-        logits,
-        args=args,
-        unconcat_tokens=batch["unconcat_tokens"],
-        total_lengths=total_lengths,
-        response_lengths=response_lengths,
-        with_entropy=calculate_entropy,
-        entropy_requires_grad=args.entropy_coef != 0,
-        max_seq_lens=max_seq_lens,
-        rollout_sampling_mask=rollout_sampling_mask,
-    )
+    if (cached := batch.pop("_chunked_lm_head_cache", None)) is not None:
+        log_probs_and_entropy = cached
+    else:
+        log_probs_and_entropy = get_log_probs_and_entropy(
+            logits,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            with_entropy=calculate_entropy,
+            entropy_requires_grad=args.entropy_coef != 0,
+            max_seq_lens=max_seq_lens,
+            rollout_sampling_mask=rollout_sampling_mask,
+        )
 
     log_probs = log_probs_and_entropy["log_probs"]
     if args.skip_actor_forward_only:

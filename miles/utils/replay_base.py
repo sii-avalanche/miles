@@ -1,3 +1,4 @@
+from collections.abc import Callable
 import logging
 import os
 
@@ -5,6 +6,8 @@ import torch
 import torch.distributed as dist
 
 logger = logging.getLogger(__name__)
+
+_PIN_MEMORY_MAX_BYTES = int(os.environ.get("MILES_REPLAY_PIN_MEMORY_MAX_MB", "16")) * 1024 * 1024
 
 
 def _get_rank():
@@ -16,30 +19,42 @@ class Replay:
         self.stream_idx = stream_idx
         self.forward_index = 0
         self.backward_index = 0
-        self.top_indices_list: list[torch.Tensor] = []
+        self.top_indices_list: list[torch.Tensor | Callable[[], torch.Tensor]] = []
 
     def record(self, top_indices: torch.Tensor):
-        buf = torch.empty_like(top_indices, device="cpu", pin_memory=True)
-        buf.copy_(top_indices)
+        nbytes = top_indices.numel() * top_indices.element_size()
+        if 0 < _PIN_MEMORY_MAX_BYTES >= nbytes and torch.cuda.is_available():
+            buf = torch.empty_like(top_indices, device="cpu", pin_memory=True)
+            buf.copy_(top_indices)
+        else:
+            buf = top_indices.detach().to(device="cpu", copy=True)
         self.top_indices_list.append(buf)
 
-    def pop_forward(self) -> torch.Tensor:
-        if self.forward_index >= len(self.top_indices_list):
+    def record_lazy(self, loader: Callable[[], torch.Tensor]):
+        self.top_indices_list.append(loader)
+
+    def _resolve_entry(self, index: int, caller: str) -> torch.Tensor:
+        if index >= len(self.top_indices_list):
             shapes = [
-                t.shape if isinstance(t, torch.Tensor) else f"non-tensor({type(t)})" for t in self.top_indices_list
+                t.shape if isinstance(t, torch.Tensor) else f"lazy({type(t).__name__})"
+                for t in self.top_indices_list
             ]
             raise IndexError(
-                f"pop_forward out of range: forward_index={self.forward_index}, "
-                f"len(top_indices_list)={len(self.top_indices_list)}, shapes={shapes}"
+                f"{caller} out of range: index={index}, "
+                f"len(top_indices_list)={len(self.top_indices_list)}, entries={shapes}"
             )
-        top_indices = self.top_indices_list[self.forward_index]
+        entry = self.top_indices_list[index]
+        return entry() if callable(entry) else entry
+
+    def pop_forward(self) -> torch.Tensor:
+        top_indices = self._resolve_entry(self.forward_index, "pop_forward")
         self.forward_index += 1
-        return top_indices.to(torch.cuda.current_device())
+        return top_indices.to(torch.cuda.current_device()) if torch.cuda.is_available() else top_indices
 
     def pop_backward(self) -> torch.Tensor:
-        top_indices = self.top_indices_list[self.backward_index]
+        top_indices = self._resolve_entry(self.backward_index, "pop_backward")
         self.backward_index += 1
-        return top_indices.to(torch.cuda.current_device())
+        return top_indices.to(torch.cuda.current_device()) if torch.cuda.is_available() else top_indices
 
     def clear(self):
         self.forward_index = 0

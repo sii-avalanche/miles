@@ -485,6 +485,8 @@ def slice_log_prob_with_cp(
     max_token_len: int | None = None,
 ) -> list[float] | torch.Tensor:
     assert len(log_prob) == response_length
+    if not isinstance(log_prob, (list, torch.Tensor)):
+        log_prob = torch.as_tensor(log_prob)
 
     parallel_state = get_parallel_state()
     cp_size = parallel_state.cp.size

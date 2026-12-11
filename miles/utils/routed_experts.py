@@ -37,6 +37,8 @@ def resolve_routed_experts(
     num_tokens: int,
     num_layers: int,
     moe_router_topk: int,
+    *,
+    keep_compact: bool = False,
 ):
     if is_boxed_ray_ref(routed_experts):
         import ray
@@ -44,4 +46,6 @@ def resolve_routed_experts(
         routed_experts = ray.get(routed_experts.inner)
     if isinstance(routed_experts, str):
         return decode_routed_experts(routed_experts, num_tokens, num_layers, moe_router_topk)
+    if not keep_compact and isinstance(routed_experts, np.ndarray) and routed_experts.dtype != np.int32:
+        return routed_experts.astype(np.int32)
     return routed_experts

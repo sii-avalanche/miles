@@ -2,6 +2,7 @@ import itertools
 import logging
 
 from miles.rollout.filter_hub.snr_filter import group_reward_variance, snr_aware_filter, variance_metrics
+from miles.utils.sample_replay_spool import cleanup_samples_replay_spool
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -15,13 +16,18 @@ def postprocess_rollout_data(args, data, train_parallel_config):
     variances = [group_reward_variance(args, group) for group in data]
     metrics = variance_metrics(variances)
     if args.snr_filter_keep_ratio is not None:
+        prev_groups = list(data)
         data, snr_metrics = snr_aware_filter(args, data, variances)
+        kept_ids = {id(g) for g in data}
+        for g in prev_groups:
+            if id(g) not in kept_ids:
+                cleanup_samples_replay_spool(g)
         metrics = metrics | snr_metrics
     metadata["metrics"] = metrics
 
-    # flatten the data if it is a list of lists
-    while isinstance(data[0], list):
-        data = list(itertools.chain.from_iterable(data))
+    # Recursively flatten nested list structures (groups may mix flat resumed
+    # ``list[Sample]`` with nested ``list[list[Sample]]`` from multi-leaf/avacore rollouts).
+    data = _flatten_samples(data)
 
     # Compact rollouts must not be trimmed by sample count; the schedule drops
     # whole trailing rollouts instead.
@@ -42,6 +48,7 @@ def postprocess_rollout_data(args, data, train_parallel_config):
             if trim_len == 0:
                 raise ValueError(f"Not enough samples {len(data)} for global_batch_size {global_batch_size}")
             origin_data_length = len(data)
+            cleanup_samples_replay_spool(data[trim_len:])
             data = data[:trim_len]
             logger.info(f"trim number of samples from {origin_data_length} to {trim_len}")
         logger.info(f"Final collected {len(data)} samples from rollout to train")
@@ -55,7 +62,7 @@ def validate_compact_rollout_ids(node, depth=0):
     if isinstance(node, Sample):
         return
     assert isinstance(node, list), f"unexpected rollout output node type: {type(node).__name__}"
-    if node and isinstance(node[0], Sample):
+    if node and all(isinstance(x, Sample) for x in node):
         if depth >= 2 and len(node) > 1:
             rids = [s.rollout_id for s in node]
             missing = [i for i, r in enumerate(rids) if r is None]
@@ -68,6 +75,20 @@ def validate_compact_rollout_ids(node, depth=0):
         return
     for item in node:
         validate_compact_rollout_ids(item, depth + 1)
+
+
+def _flatten_samples(node) -> list[Sample]:
+    out: list[Sample] = []
+
+    def _walk(item):
+        if isinstance(item, list):
+            for sub in item:
+                _walk(sub)
+        else:
+            out.append(item)
+
+    _walk(node)
+    return out
 
 
 def _first_sample(group):

@@ -1,4 +1,5 @@
 import asyncio
+import os
 import logging
 import socket
 from typing import NamedTuple
@@ -51,12 +52,13 @@ class InfoActor:
         return ray.util.get_node_ip_address(), ray.get_gpu_ids()[0]
 
 
-def sort_key(x):
+def sort_key(x, head_ip: str | None = None):
     index, node_identifier, gpu_id = x
-    # Sort by node IP number and then by GPU ID
+    # Sort Head node first when requested (so non-colocated actor training owns Head and SGLang HostCache never lands on Head),
+    # then by node IP number and GPU ID.
+    ip_address = node_identifier
     try:
         # try to parse it as an IP address.
-        ip_address = node_identifier
         node_ip_parts = list(map(int, ip_address.split(".")))
     except ValueError:
         # Try to resolve the hostname to an IP address.
@@ -69,7 +71,8 @@ def sort_key(x):
             # representation that allows for sorting.
             node_ip_parts = [ord(c) for c in node_identifier]
 
-    return (node_ip_parts, gpu_id)
+    is_non_head = 0 if (head_ip is not None and (node_identifier == head_ip or ip_address == head_ip)) else 1
+    return (is_non_head, node_ip_parts, gpu_id)
 
 
 class PlacementGroupInfo(NamedTuple):
@@ -78,10 +81,14 @@ class PlacementGroupInfo(NamedTuple):
     pg_reordered_gpu_ids: list[int]
 
 
-def _create_placement_group(num_gpus) -> PlacementGroupInfo:
+def _create_placement_group(num_gpus, *, prefer_head_first: bool = False) -> PlacementGroupInfo:
     """Create a placement group with the specified number of GPUs."""
     if num_gpus == 0:
         return None, [], []
+
+    head_ip = ray.util.get_node_ip_address() if prefer_head_first else None
+    if head_ip is not None:
+        logger.info(f"Pinning Head node ({head_ip}) to leading placement-group bundles (actor training role)")
 
     bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
     pg = placement_group(bundles, strategy="PACK")
@@ -104,7 +111,7 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
         ray.kill(actor)
 
     bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
-    sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
+    sorted_bundle_infos = sorted(bundle_infos, key=lambda item: sort_key(item, head_ip=head_ip))
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
     # Map from logical index -> physical GPU ID
     pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
@@ -147,9 +154,14 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
     """Create placement groups for actor and rollout engines."""
 
     num_gpus, rollout_offset = _get_placement_group_layout(args)
+    prefer_head_first = bool(not getattr(args, "colocate", False) and rollout_offset > 0)
 
-    logger.info(f"Creating placement group with {num_gpus} GPUs...")
-    pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(num_gpus)
+    logger.info(
+        f"Creating placement group with {num_gpus} GPUs (rollout_offset={rollout_offset}, prefer_head_first={prefer_head_first})..."
+    )
+    pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(
+        num_gpus, prefer_head_first=prefer_head_first
+    )
 
     rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_offset:]
     rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_offset:]
@@ -324,12 +336,24 @@ async def update_weights(
 async def _maybe_log_inference_engine_weight_checksums(
     args, *, inference_controller: BaseWorkerHandle, rollout_id: int | None, trainer_model_id: str | None
 ) -> None:
+    if os.environ.get("MILES_SKIP_WEIGHT_CHECKSUM", "").lower() in ("1", "true", "yes"):
+        return
     if not is_event_logger_initialized():
         return
     if args.debug_train_only or args.debug_rollout_only:
         return
 
-    check_weights_result = await inference_controller.check_weights(action="checksum", model_id=trainer_model_id)
+    try:
+        check_weights_result = await asyncio.wait_for(
+            inference_controller.check_weights(action="checksum", model_id=trainer_model_id),
+            timeout=60.0,
+        )
+    except TimeoutError:
+        logger.warning("Timed out waiting for inference engine weight checksums (60s); skipping audit event.")
+        return
+    except Exception as exc:
+        logger.warning("Failed to collect inference engine weight checksums (%r); skipping audit event.", exc)
+        return
     if not check_weights_result:
         return
     engine_checksums = flatten_inference_engine_checksums(check_weights_result)
