@@ -99,6 +99,12 @@ class Sample:
     rollout_indexer_topk: numpy.ndarray | None = (
         None  # Indexer topk from rollout engine. shape: (num_tokens-1, num_indexer_layers, index_topk), dtype=int32
     )
+    rollout_indexer_refs: list[dict] | None = (
+        None  # Lightweight GPFS indexer-zstd-v1/v2 manifest list (bypasses AvaCore/Ray tensor transport)
+    )
+    rollout_replay_spool: Any = (
+        None  # Per-sample GPFS spool-and-unlink handle for R3 + Score Centering + sampling mask while queued
+    )
     remove_sample: bool = False
     teacher_log_probs: list[float] | None = None  # Log probabilities from teacher model for OPD
     opd_reverse_kl: list[float] | None = None  # Precomputed per-token OPD reverse-KL estimate
@@ -208,6 +214,25 @@ class Sample:
 
     def to_dict(self):
         value = self.__dict__.copy()
+        spool = value.pop("rollout_replay_spool", None)
+        if spool is not None:
+            r3, sc_ids, sc_lps, sm_pair = spool.load_all(unlink=False)
+            if value.get("rollout_routed_experts") is None and r3 is not None:
+                value["rollout_routed_experts"] = r3
+            if value.get("rollout_topk_token_ids") is None and sc_ids is not None:
+                value["rollout_topk_token_ids"] = sc_ids.to_dense() if hasattr(sc_ids, "to_dense") else sc_ids
+            if value.get("rollout_topk_log_probs") is None and sc_lps is not None:
+                value["rollout_topk_log_probs"] = sc_lps.to_dense() if hasattr(sc_lps, "to_dense") else sc_lps
+            if value.get("rollout_sampling_mask") is None and sm_pair is not None:
+                value["rollout_sampling_mask"] = RolloutSamplingMask(
+                    ids=torch.as_tensor(sm_pair[0]),
+                    offsets=torch.as_tensor(sm_pair[1]),
+                )
+        else:
+            for k_sc in ("rollout_topk_token_ids", "rollout_topk_log_probs"):
+                v_sc = value.get(k_sc)
+                if v_sc is not None and hasattr(v_sc, "to_dense"):
+                    value[k_sc] = v_sc.to_dense()
         value["status"] = self.status.value
         value["spec_info"] = self.spec_info.to_dict()
         value["prefix_cache_info"] = self.prefix_cache_info.to_dict()
@@ -312,6 +337,18 @@ class Sample:
         assert (
             n <= self.response_length
         ), f"cannot strip {n} tokens: only {self.response_length} output tokens available"
+        was_spooled = self.rollout_replay_spool is not None
+        if was_spooled:
+            r3, sc_ids, sc_lps, sm_pair = self.rollout_replay_spool.load_all(unlink=True)
+            self.rollout_replay_spool = None
+            self.rollout_routed_experts = r3
+            self.rollout_topk_token_ids = sc_ids
+            self.rollout_topk_log_probs = sc_lps
+            if self.rollout_sampling_mask is None and sm_pair is not None:
+                self.rollout_sampling_mask = RolloutSamplingMask(
+                    ids=torch.as_tensor(sm_pair[0]),
+                    offsets=torch.as_tensor(sm_pair[1]),
+                )
         self.tokens = self.tokens[:-n]
         self.response_length -= n
         if self.turn_advantage_offsets is not None:
@@ -338,12 +375,33 @@ class Sample:
             self.rollout_routed_experts = self.rollout_routed_experts[:-n]
         if self.rollout_indexer_topk is not None:
             self.rollout_indexer_topk = self.rollout_indexer_topk[:-n]
+        if self.rollout_indexer_refs is not None:
+            target_rows = max(0, len(self.tokens) - 1)
+            sliced_refs: list[dict] = []
+            remaining = target_rows
+            pos = 0
+            for ref in self.rollout_indexer_refs:
+                if remaining <= 0:
+                    break
+                cur_vis = int(ref.get("visible", ref["rows"]))
+                keep_vis = min(cur_vis, remaining)
+                new_ref = dict(ref)
+                new_ref["start"] = pos
+                new_ref["visible"] = keep_vis
+                sliced_refs.append(new_ref)
+                pos += keep_vis
+                remaining -= keep_vis
+            self.rollout_indexer_refs = sliced_refs
         for call in self.weight_versions:
             call.spans = [
                 span if span.abs_end <= len(self.tokens) else replace(span, abs_end=len(self.tokens))
                 for span in call.spans
                 if span.abs_start < len(self.tokens)
             ]
+        if was_spooled:
+            from miles.utils.sample_replay_spool import spool_sample_replay_inplace
+
+            spool_sample_replay_inplace(self)
 
     def reset_for_retry(self) -> None:
         """Reset generated outputs so the original prompt can be re-sampled.
@@ -364,8 +422,12 @@ class Sample:
         self.rollout_topk_token_ids = None
         self.rollout_topk_log_probs = None
         self.rollout_sampling_mask = None
+        if self.rollout_replay_spool is not None:
+            self.rollout_replay_spool.unlink()
+            self.rollout_replay_spool = None
         self.rollout_routed_experts = None
         self.rollout_indexer_topk = None
+        self.rollout_indexer_refs = None
         self.status = Sample.Status.ABORTED
         self.trainer_model_id = None
         self.non_generation_time = 0.0

@@ -635,7 +635,7 @@ class MegatronTrainRayActor(TrainRayActor):
             )
         )
 
-        compute_advantages_and_returns(self.args, rollout_data, rollout_id=rollout_id)
+        compute_advantages_and_returns(self.args, rollout_data)
 
         self.args.loss_type = "value_loss"
         train_step_outcome: TrainStepOutcome = train(
@@ -765,7 +765,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
                 # Calculate adv and returns. Need to performed before training (instead of on the fly),
                 # because we may need normalize the whole rollout.
-                compute_advantages_and_returns(self.args, rollout_data, rollout_id=rollout_id)
+                compute_advantages_and_returns(self.args, rollout_data)
                 log_train_advantage_computation_event(rollout_data)
 
             if self.rollout_data_postprocess is not None:

@@ -132,6 +132,7 @@ def policy_loss_function(
             entropy_requires_grad=args.entropy_coef != 0,
             max_seq_lens=max_seq_lens,
             rollout_sampling_mask=rollout_sampling_mask,
+            rollout_temperatures=batch.get("rollout_temperatures"),
         )
 
     log_probs = log_probs_and_entropy["log_probs"]

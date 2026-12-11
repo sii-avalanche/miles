@@ -200,7 +200,7 @@ def loss_function(
 
     # Forces autograd to traverse the full graph on every rank to avoid hang.
     # fp32 sum: an fp16 logits sum can overflow to inf, and 0 * inf is nan.
-    if parallel_state.cp.size > 1 and args.allgather_cp:
+    if (parallel_state.cp.size > 1 and args.allgather_cp) or getattr(args, "lm_head_chunk_size", -1) > 0:
         loss = loss + 0 * logits.sum(dtype=torch.float32)
 
     # Here we need to divide by cp_size because to cancel the multiply in Megatron.

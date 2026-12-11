@@ -19,17 +19,22 @@ from __future__ import annotations
 
 from argparse import Namespace
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from megatron.core.tensor_parallel.mappings import gather_from_tensor_model_parallel_region
-
-from miles.backends.training_utils.data.context_parallel import allgather_cp_redistribute
+from miles.backends.training_utils.data.context_parallel import (
+    allgather_cp_redistribute,
+    get_logits_and_tokens_offset_with_cp,
+)
 from miles.backends.training_utils.data.sampling_mask import build_local_sampling_mask
-from miles.backends.training_utils.loss.hub.logit_processors import _iter_response_chunks, get_log_probs_and_entropy
+from miles.backends.training_utils.loss.hub.logit_processors import (
+    get_log_probs_and_entropy,
+    resolve_sample_temperature,
+)
 from miles.backends.training_utils.loss.hub.math_utils import calculate_log_probs_and_entropy
 from miles.backends.training_utils.loss.hub.score_centering import selected_log_probs_and_entropy
 from miles.backends.training_utils.loss.hub.score_centering_loss import _candidate_ids
@@ -95,6 +100,176 @@ def should_use_chunked_lm_head_train(
     )
 
 
+@dataclass(frozen=True)
+class _ResponseChunkSpec:
+    """Cached slice ranges into flattened `[N_flat, H]` hidden states for one sample."""
+
+    slices: tuple[tuple[int, int], ...]
+    tokens: torch.Tensor
+    response_indices: Sequence[int]
+    num_rows: int
+
+    def extract_subchunk(self, hidden_flat: torch.Tensor, start: int, end: int) -> torch.Tensor:
+        if start >= end or not self.slices:
+            return hidden_flat[0:0]
+        if len(self.slices) == 1:
+            lo, _ = self.slices[0]
+            return hidden_flat[lo + start : lo + end]
+        (lo0, hi0), (lo1, _) = self.slices
+        n0 = hi0 - lo0
+        if end <= n0:
+            return hidden_flat[lo0 + start : lo0 + end]
+        if start >= n0:
+            return hidden_flat[lo1 + (start - n0) : lo1 + (end - n0)]
+        return torch.cat(
+            (hidden_flat[lo0 + start : hi0], hidden_flat[lo1 : lo1 + (end - n0)]),
+            dim=0,
+        )
+
+    def accumulate_grad(self, grad_flat: torch.Tensor, start: int, end: int, grad_sub: torch.Tensor) -> None:
+        if start >= end or not self.slices:
+            return
+        if len(self.slices) == 1:
+            lo, _ = self.slices[0]
+            grad_flat[lo + start : lo + end].add_(grad_sub)
+            return
+        (lo0, hi0), (lo1, _) = self.slices
+        n0 = hi0 - lo0
+        if end <= n0:
+            grad_flat[lo0 + start : lo0 + end].add_(grad_sub)
+        elif start >= n0:
+            grad_flat[lo1 + (start - n0) : lo1 + (end - n0)].add_(grad_sub)
+        else:
+            split0 = n0 - start
+            grad_flat[lo0 + start : hi0].add_(grad_sub[:split0])
+            grad_flat[lo1 : lo1 + (end - n0)].add_(grad_sub[split0:])
+
+
+def _normalize_slice(start: int, stop: int, length: int) -> tuple[int, int]:
+    s = max(0, start + length if start < 0 else min(length, start))
+    e = max(s, stop + length if stop < 0 else min(length, stop))
+    return s, e
+
+
+def _flatten_hidden_bsh(hidden_bsh: torch.Tensor, qkv_format: str, max_seq_lens: list[int] | None) -> torch.Tensor:
+    assert hidden_bsh.dim() == 3, f"{hidden_bsh.shape}"
+    if qkv_format == "thd":
+        assert hidden_bsh.size(0) == 1, f"{hidden_bsh.shape}"
+        return hidden_bsh.squeeze(0)
+    assert max_seq_lens is not None
+    return hidden_bsh.view(-1, hidden_bsh.size(-1))
+
+
+def _build_response_chunk_specs(
+    flat_rows: int,
+    *,
+    args: Namespace,
+    unconcat_tokens: list[torch.Tensor],
+    total_lengths: list[int],
+    response_lengths: list[int],
+    max_seq_lens: list[int] | None,
+    include_response_indices: bool,
+) -> list[_ResponseChunkSpec]:
+    qkv_format = args.qkv_format
+    parallel_state = get_parallel_state()
+    cp_size = parallel_state.cp.size
+    specs: list[_ResponseChunkSpec] = []
+    end = 0
+    seq_start = 0
+
+    for i, (tokens, total_length, response_length) in enumerate(
+        zip(unconcat_tokens, total_lengths, response_lengths, strict=False)
+    ):
+        max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
+        if cp_size == 1:
+            if qkv_format == "bshd":
+                assert max_seq_len is not None
+                end = max_seq_len * i + total_length
+            else:
+                end += total_length
+            start = end - response_length
+            lo, hi = _normalize_slice(start - 1, end - 1, flat_rows)
+            slices = ((lo, hi),) if hi > lo else ()
+            tokens_chunk = tokens[-response_length:] if response_length else tokens[0:0]
+            response_indices: Sequence[int] = range(response_length) if include_response_indices else ()
+        elif args.allgather_cp:
+            if qkv_format == "bshd":
+                assert max_seq_len is not None
+                logits_local_len = max_seq_len // cp_size
+                logits_offset = i * logits_local_len
+                sample_start = 0
+            else:
+                logits_local_len = flat_rows
+                logits_offset = 0
+                sample_start = seq_start
+            cp_rank = parallel_state.cp.rank
+            chunk_start = cp_rank * logits_local_len
+            chunk_end = chunk_start + logits_local_len
+
+            prompt_length = total_length - response_length
+            logit_global_start = sample_start + prompt_length - 1
+            logit_global_end = sample_start + total_length - 1
+
+            s = max(logit_global_start, chunk_start)
+            e = min(logit_global_end, chunk_end)
+            if e <= s:
+                slices = ()
+                tokens_chunk = tokens[0:0]
+                response_indices = ()
+            else:
+                lo = logits_offset + s - chunk_start
+                hi = logits_offset + e - chunk_start
+                slices = ((lo, hi),)
+                tokens_chunk = tokens[(s + 1) - sample_start : (e + 1) - sample_start]
+                response_indices = (
+                    range(s - logit_global_start, e - logit_global_start) if include_response_indices else ()
+                )
+        else:
+            chunk_size, chunks_offset, logits_offset, tokens_offset = get_logits_and_tokens_offset_with_cp(
+                total_length, response_length, qkv_format, max_seq_len
+            )
+            base0 = end
+            base1 = end + chunk_size
+            end += 2 * chunk_size
+
+            lo0 = base0 + (logits_offset[0][0] - chunks_offset[0][0])
+            hi0 = base0 + (logits_offset[0][1] - chunks_offset[0][0])
+            lo1 = base1 + (logits_offset[1][0] - chunks_offset[1][0])
+            hi1 = base1 + (logits_offset[1][1] - chunks_offset[1][0])
+            raw_slices = []
+            if hi0 > lo0:
+                raw_slices.append((lo0, hi0))
+            if hi1 > lo1:
+                raw_slices.append((lo1, hi1))
+            slices = tuple(raw_slices)
+            tokens_0 = tokens[tokens_offset[0][0] : tokens_offset[0][1]]
+            tokens_1 = tokens[tokens_offset[1][0] : tokens_offset[1][1]]
+            tokens_chunk = torch.cat([tokens_0, tokens_1], dim=0)
+            if include_response_indices:
+                prompt_length = total_length - response_length
+                response_indices = [
+                    *range(tokens_offset[0][0] - prompt_length, tokens_offset[0][1] - prompt_length),
+                    *range(tokens_offset[1][0] - prompt_length, tokens_offset[1][1] - prompt_length),
+                ]
+            else:
+                response_indices = ()
+
+        seq_start += total_length
+        num_rows = sum(hi - lo for lo, hi in slices)
+        assert num_rows == tokens_chunk.size(0), f"{num_rows} vs {tokens_chunk.size(0)}"
+        if include_response_indices:
+            assert len(response_indices) == num_rows
+        specs.append(
+            _ResponseChunkSpec(
+                slices=slices,
+                tokens=tokens_chunk,
+                response_indices=response_indices,
+                num_rows=num_rows,
+            )
+        )
+    return specs
+
+
 def _resolve_output_weight(output_layer: Any, output_weight: torch.Tensor | None) -> torch.Tensor:
     if output_weight is not None:
         return output_weight
@@ -104,26 +279,15 @@ def _resolve_output_weight(output_layer: Any, output_weight: torch.Tensor | None
     return next(output_layer.parameters())
 
 
-def _should_gather_tp_logits(output_layer: Any, runtime_gather_output: bool | None, tp_size: int) -> bool:
-    if tp_size <= 1:
-        return False
-    if runtime_gather_output is not None:
-        return bool(runtime_gather_output)
-    return bool(getattr(output_layer, "gather_output", False))
-
-
 def _project_rows_from_weight(
     h_rows: torch.Tensor,
     w_param: torch.Tensor,
     *,
-    gather_tp: bool,
-    tp_group: Any,
     scale_logits: Callable[[torch.Tensor], torch.Tensor],
     fp32_output: bool,
 ) -> torch.Tensor:
+    # Always keep vocab-parallel sharded [chunk, V / TP] logits for downstream TP-aware reductions.
     raw_logits = F.linear(h_rows.to(w_param.dtype), w_param)
-    if gather_tp:
-        raw_logits = gather_from_tensor_model_parallel_region(raw_logits, group=tp_group)
     logits_cv = scale_logits(raw_logits)
     if fp32_output and logits_cv.dtype != torch.float32:
         logits_cv = logits_cv.float()
@@ -159,6 +323,7 @@ def _eval_sc_from_logits(
     *,
     args: Namespace,
     tp_group: Any,
+    temperature: float,
     with_entropy: bool,
     replay: bool,
     support_only: bool,
@@ -168,7 +333,7 @@ def _eval_sc_from_logits(
         ids_sub,
         group=tp_group,
         vocab_size=getattr(args, "vocab_size", None),
-        temperature=args.rollout_temperature,
+        temperature=temperature,
         chunk_size=args.log_probs_chunk_size,
         with_entropy=with_entropy and (not replay or support_only),
         sampling_support=support_only,
@@ -198,6 +363,7 @@ def _eval_pl_from_logits(
     tp_group: Any,
     tp_size: int,
     tp_rank: int,
+    temperature: float,
     with_entropy: bool,
     entropy_requires_grad: bool,
     rollout_sampling_mask: Sequence[RolloutSamplingMask] | None,
@@ -218,7 +384,7 @@ def _eval_pl_from_logits(
             tok_sub.unsqueeze(-1),
             group=tp_group if tp_size > 1 else None,
             vocab_size=getattr(args, "vocab_size", None),
-            temperature=args.rollout_temperature,
+            temperature=temperature,
             chunk_size=args.log_probs_chunk_size,
             with_entropy=with_entropy,
         )
@@ -238,7 +404,7 @@ def _eval_pl_from_logits(
             true_on_policy=args.true_on_policy_mode,
             vocab_size=getattr(args, "vocab_size", None),
             sampling_mask=sampling_mask,
-            temperature=1.0 if args.true_on_policy_mode else args.rollout_temperature,
+            temperature=1.0 if args.true_on_policy_mode else temperature,
             debug_unified_grad_fused_logprob=args.debug_unified_grad_fused_logprob,
         )
         lp = lp.squeeze(-1)
@@ -259,19 +425,18 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         args: Namespace = meta["args"]
         batch: RolloutBatch = meta["batch"]
-        output_layer: Any = meta["output_layer"]
-        runtime_gather_output: bool | None = meta["runtime_gather_output"]
         scale_logits: Callable[[torch.Tensor], torch.Tensor] = meta["scale_logits"]
         fp32_output: bool = meta["fp32_output"]
         mode: str = meta["mode"]
         rollout_sampling_mask: Sequence[RolloutSamplingMask] | None = meta.get("rollout_sampling_mask")
+        chunk_specs: list[_ResponseChunkSpec] = meta["chunk_specs"]
+        rollout_temperatures = batch.get("rollout_temperatures")
 
         parallel = get_parallel_state()
         tp_size = parallel.tp.size
         tp_rank = parallel.tp.rank
         tp_group_all = parallel.tp.group
         tp_group_sc = tp_group_all if tp_size > 1 else None
-        gather_tp = _should_gather_tp_logits(output_layer, runtime_gather_output, tp_size)
         lm_chunk = int(args.lm_head_chunk_size)
 
         with_entropy = bool(args.entropy_coef != 0 or args.observe_training_entropy)
@@ -279,29 +444,18 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
         replay = bool(getattr(args, "use_sampling_support_replay", False))
         support_only = replay and not args.use_kl_loss
 
-        include_resp_idx = mode == "score_centering" or rollout_sampling_mask is not None
-        chunks = list(
-            _iter_response_chunks(
-                hidden_bsh.detach(),
-                args=args,
-                unconcat_tokens=batch["unconcat_tokens"],
-                total_lengths=batch["total_lengths"],
-                response_lengths=batch["response_lengths"],
-                max_seq_lens=batch.get("max_seq_lens"),
-                include_response_indices=include_resp_idx,
-            )
-        )
-
+        hidden_flat = _flatten_hidden_bsh(hidden_bsh.detach(), args.qkv_format, batch.get("max_seq_lens"))
         primary_list: list[torch.Tensor] = []
         kl_list: list[torch.Tensor] = []
         ent_list: list[torch.Tensor] = []
-        row_counts: list[int] = []
         sc_width = 1
 
         with torch.no_grad():
-            for sample_idx, (h_chunk, tokens, indices) in enumerate(chunks):
-                num_rows = h_chunk.size(0)
-                row_counts.append(num_rows)
+            for sample_idx, spec in enumerate(chunk_specs):
+                num_rows = spec.num_rows
+                tokens = spec.tokens
+                indices = spec.response_indices
+                sample_temp = resolve_sample_temperature(args, rollout_temperatures, sample_idx)
 
                 if mode == "score_centering":
                     indices_t = torch.as_tensor(list(indices), dtype=torch.long)
@@ -322,11 +476,10 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
                     sub_ents: list[torch.Tensor] = []
                     for start in range(0, num_rows, lm_chunk):
                         end = min(start + lm_chunk, num_rows)
+                        h_sub = spec.extract_subchunk(hidden_flat, start, end)
                         logits_sub = _project_rows_from_weight(
-                            h_chunk[start:end],
+                            h_sub,
                             w_param.detach(),
-                            gather_tp=gather_tp,
-                            tp_group=tp_group_sc,
                             scale_logits=scale_logits,
                             fp32_output=fp32_output,
                         )
@@ -335,6 +488,7 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
                             full_ids[start:end],
                             args=args,
                             tp_group=tp_group_sc,
+                            temperature=sample_temp,
                             with_entropy=with_entropy,
                             replay=replay,
                             support_only=support_only,
@@ -361,11 +515,10 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
                     sub_ents: list[torch.Tensor] = []
                     for start in range(0, num_rows, lm_chunk):
                         end = min(start + lm_chunk, num_rows)
+                        h_sub = spec.extract_subchunk(hidden_flat, start, end)
                         logits_sub = _project_rows_from_weight(
-                            h_chunk[start:end],
+                            h_sub,
                             w_param.detach(),
-                            gather_tp=gather_tp,
-                            tp_group=tp_group_sc,
                             scale_logits=scale_logits,
                             fp32_output=fp32_output,
                         )
@@ -376,6 +529,7 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
                             tp_group=tp_group_all,
                             tp_size=tp_size,
                             tp_rank=tp_rank,
+                            temperature=sample_temp,
                             with_entropy=with_entropy,
                             entropy_requires_grad=entropy_requires_grad,
                             rollout_sampling_mask=rollout_sampling_mask,
@@ -401,7 +555,6 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
 
         ctx.save_for_backward(hidden_bsh, w_param)
         ctx.meta = meta
-        ctx.row_counts = row_counts
         ctx.has_kl = bool(mode == "score_centering" and args.use_kl_loss)
         ctx.has_ent = with_entropy
         ctx.entropy_requires_grad = entropy_requires_grad
@@ -417,23 +570,23 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, None]:
         hidden_bsh, w_param = ctx.saved_tensors
         meta = ctx.meta
-        row_counts: list[int] = ctx.row_counts
 
         args: Namespace = meta["args"]
         batch: RolloutBatch = meta["batch"]
         output_layer: Any = meta["output_layer"]
-        runtime_gather_output: bool | None = meta["runtime_gather_output"]
         scale_logits: Callable[[torch.Tensor], torch.Tensor] = meta["scale_logits"]
         fp32_output: bool = meta["fp32_output"]
         mode: str = meta["mode"]
         rollout_sampling_mask: Sequence[RolloutSamplingMask] | None = meta.get("rollout_sampling_mask")
+        chunk_specs: list[_ResponseChunkSpec] = meta["chunk_specs"]
+        row_counts = [spec.num_rows for spec in chunk_specs]
+        rollout_temperatures = batch.get("rollout_temperatures")
 
         parallel = get_parallel_state()
         tp_size = parallel.tp.size
         tp_rank = parallel.tp.rank
         tp_group_all = parallel.tp.group
         tp_group_sc = tp_group_all if tp_size > 1 else None
-        gather_tp = _should_gather_tp_logits(output_layer, runtime_gather_output, tp_size)
         lm_chunk = int(args.lm_head_chunk_size)
 
         with_entropy = ctx.has_ent
@@ -472,26 +625,18 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
                 grad_w_fp32 = torch.zeros_like(w_param, dtype=torch.float32)
 
         w_det = w_param.detach()
-        include_resp_idx = mode == "score_centering" or rollout_sampling_mask is not None
+        hidden_flat = _flatten_hidden_bsh(hidden_bsh.detach(), args.qkv_format, batch.get("max_seq_lens"))
+        grad_hidden_flat = torch.zeros_like(hidden_flat) if hidden_bsh.requires_grad else None
 
         with torch.enable_grad():
-            hidden_req = hidden_bsh.detach().requires_grad_(True)
-            chunks = list(
-                _iter_response_chunks(
-                    hidden_req,
-                    args=args,
-                    unconcat_tokens=batch["unconcat_tokens"],
-                    total_lengths=batch["total_lengths"],
-                    response_lengths=batch["response_lengths"],
-                    max_seq_lens=batch.get("max_seq_lens"),
-                    include_response_indices=include_resp_idx,
-                )
-            )
-
-            for sample_idx, (h_chunk, tokens, indices) in enumerate(chunks):
-                num_rows = h_chunk.size(0)
+            for sample_idx, spec in enumerate(chunk_specs):
+                num_rows = spec.num_rows
                 if num_rows == 0:
                     continue
+
+                tokens = spec.tokens
+                indices = spec.response_indices
+                sample_temp = resolve_sample_temperature(args, rollout_temperatures, sample_idx)
 
                 g_prim_sample = grad_prim_splits[sample_idx]
                 g_kl_sample = grad_kl_splits[sample_idx]
@@ -508,16 +653,11 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
 
                 for start in range(0, num_rows, lm_chunk):
                     end = min(start + lm_chunk, num_rows)
-                    h_sub = h_chunk[start:end]
+                    h_sub = spec.extract_subchunk(hidden_flat, start, end)
                     h_sub_det = h_sub.detach().to(w_det.dtype).contiguous()
 
                     raw_logits = F.linear(h_sub_det, w_det).detach().requires_grad_(True)
-                    proj_logits = (
-                        gather_from_tensor_model_parallel_region(raw_logits, group=tp_group_sc)
-                        if gather_tp
-                        else raw_logits
-                    )
-                    logits_sub = scale_logits(proj_logits)
+                    logits_sub = scale_logits(raw_logits)
                     if fp32_output and logits_sub.dtype != torch.float32:
                         logits_sub = logits_sub.float()
 
@@ -531,6 +671,7 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
                             full_ids[start:end],
                             args=args,
                             tp_group=tp_group_sc,
+                            temperature=sample_temp,
                             with_entropy=with_entropy and entropy_requires_grad,
                             replay=replay,
                             support_only=support_only,
@@ -552,6 +693,7 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
                             tp_group=tp_group_all,
                             tp_size=tp_size,
                             tp_rank=tp_rank,
+                            temperature=sample_temp,
                             with_entropy=with_entropy and entropy_requires_grad,
                             entropy_requires_grad=entropy_requires_grad,
                             rollout_sampling_mask=rollout_sampling_mask,
@@ -569,9 +711,9 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
                         continue
 
                     d_raw_logits = torch.autograd.grad(outs, raw_logits, g_outs)[0].to(w_det.dtype).contiguous()
-                    if hidden_bsh.requires_grad:
-                        grad_h_sub = torch.matmul(d_raw_logits, w_det).to(h_sub.dtype)
-                        torch.autograd.backward(h_sub, grad_h_sub, retain_graph=True)
+                    if grad_hidden_flat is not None:
+                        grad_h_sub = torch.matmul(d_raw_logits, w_det).to(grad_hidden_flat.dtype)
+                        spec.accumulate_grad(grad_hidden_flat, start, end, grad_h_sub)
 
                     if need_wgrad and not getattr(w_param, "zero_out_wgrad", False):
                         if grad_acc_fusion:
@@ -582,9 +724,9 @@ class _ChunkedLMHeadTrainFn(torch.autograd.Function):
                             grad_w_fp32.addmm_(d_raw_logits.float().t(), h_sub_det.float())
 
         grad_hidden: torch.Tensor | None = None
-        if hidden_bsh.requires_grad:
-            grad_hidden = hidden_req.grad if hidden_req.grad is not None else torch.zeros_like(hidden_bsh)
-            if tp_size > 1 and not gather_tp:
+        if grad_hidden_flat is not None:
+            grad_hidden = grad_hidden_flat.view_as(hidden_bsh)
+            if tp_size > 1:
                 dist.all_reduce(grad_hidden, group=tp_group_all)
 
         grad_weight: torch.Tensor | None = None
@@ -625,11 +767,12 @@ def chunked_forward_only_output_processor(
     hidden_states: torch.Tensor,
     output_layer: Any,
     output_weight: torch.Tensor | None,
-    runtime_gather_output: bool | None,
+    runtime_gather_output: bool | None = None,
     context: dict[str, Any],
     scale_logits: Callable[[torch.Tensor], torch.Tensor],
     **_unused: Any,
 ) -> torch.Tensor:
+    del runtime_gather_output
     args: Namespace = context["args"]
     unconcat_tokens: list[torch.Tensor] = context["unconcat_tokens"]
     total_lengths: list[int] = context["total_lengths"]
@@ -637,23 +780,23 @@ def chunked_forward_only_output_processor(
     with_entropy: bool = context["with_entropy"]
     max_seq_lens: list[int] | None = context["max_seq_lens"]
     rollout_sampling_mask: Sequence[RolloutSamplingMask] | None = context["rollout_sampling_mask"]
+    rollout_temperatures = context.get("rollout_temperatures")
     fp32_output: bool = context["fp32_output"]
 
     hidden_bsh = hidden_states.transpose(0, 1).contiguous()
+    hidden_flat = _flatten_hidden_bsh(hidden_bsh, args.qkv_format, max_seq_lens)
     w_param = _resolve_output_weight(output_layer, output_weight)
     parallel_state = get_parallel_state()
     tp_size = parallel_state.tp.size
     tp_rank = parallel_state.tp.rank
     tp_group_all = parallel_state.tp.group
-    tp_group_sc = tp_group_all if tp_size > 1 else None
-    gather_tp = _should_gather_tp_logits(output_layer, runtime_gather_output, tp_size)
     lm_chunk = int(args.lm_head_chunk_size)
 
     log_probs_list: list[torch.Tensor] = []
     entropy_list: list[torch.Tensor] = []
 
-    response_chunks = _iter_response_chunks(
-        hidden_bsh,
+    chunk_specs = _build_response_chunk_specs(
+        hidden_flat.size(0),
         args=args,
         unconcat_tokens=unconcat_tokens,
         total_lengths=total_lengths,
@@ -662,34 +805,35 @@ def chunked_forward_only_output_processor(
         include_response_indices=rollout_sampling_mask is not None,
     )
 
-    for sample_index, (h_chunk, tokens_chunk, response_indices) in enumerate(response_chunks):
-        num_rows = h_chunk.size(0)
+    for sample_index, spec in enumerate(chunk_specs):
+        num_rows = spec.num_rows
         if num_rows == 0:
-            log_probs_list.append(h_chunk.new_empty((0,), dtype=torch.float32))
+            log_probs_list.append(hidden_flat.new_empty((0,), dtype=torch.float32))
             if with_entropy:
-                entropy_list.append(h_chunk.new_empty((0,), dtype=torch.float32))
+                entropy_list.append(hidden_flat.new_empty((0,), dtype=torch.float32))
             continue
 
-        resp_idx_list = list(response_indices) if rollout_sampling_mask is not None else None
+        sample_temp = resolve_sample_temperature(args, rollout_temperatures, sample_index)
+        resp_idx_list = list(spec.response_indices) if rollout_sampling_mask is not None else None
         sub_lps: list[torch.Tensor] = []
         sub_ents: list[torch.Tensor] = []
         for start in range(0, num_rows, lm_chunk):
             end = min(start + lm_chunk, num_rows)
+            h_sub = spec.extract_subchunk(hidden_flat, start, end)
             logits_sub = _project_rows_from_weight(
-                h_chunk[start:end],
+                h_sub,
                 w_param,
-                gather_tp=gather_tp,
-                tp_group=tp_group_sc,
                 scale_logits=scale_logits,
                 fp32_output=fp32_output,
             )
             lp_s, ent_s = _eval_pl_from_logits(
                 logits_sub,
-                tokens_chunk[start:end],
+                spec.tokens[start:end],
                 args=args,
                 tp_group=tp_group_all,
                 tp_size=tp_size,
                 tp_rank=tp_rank,
+                temperature=sample_temp,
                 with_entropy=with_entropy,
                 entropy_requires_grad=False,
                 rollout_sampling_mask=rollout_sampling_mask,
@@ -726,11 +870,12 @@ def chunked_train_output_processor(
     hidden_states: torch.Tensor,
     output_layer: Any,
     output_weight: torch.Tensor | None,
-    runtime_gather_output: bool | None,
+    runtime_gather_output: bool | None = None,
     context: dict[str, Any],
     scale_logits: Callable[[torch.Tensor], torch.Tensor],
     **_unused: Any,
 ) -> torch.Tensor:
+    del runtime_gather_output
     args: Namespace = context["args"]
     batch: RolloutBatch = context["batch"]
     fp32_output: bool = context["fp32_output"]
@@ -747,29 +892,30 @@ def chunked_train_output_processor(
 
         rollout_sampling_mask = get_rollout_sampling_masks(batch)
 
+    include_resp_idx = args.loss_type == "score_centering" or rollout_sampling_mask is not None
+    flat_rows = hidden_bsh.size(1) if args.qkv_format == "thd" else hidden_bsh.size(0) * hidden_bsh.size(1)
+    chunk_specs = _build_response_chunk_specs(
+        flat_rows,
+        args=args,
+        unconcat_tokens=batch["unconcat_tokens"],
+        total_lengths=batch["total_lengths"],
+        response_lengths=batch["response_lengths"],
+        max_seq_lens=batch.get("max_seq_lens"),
+        include_response_indices=include_resp_idx,
+    )
+    row_counts = [spec.num_rows for spec in chunk_specs]
+
     meta = {
         "args": args,
         "batch": batch,
         "output_layer": output_layer,
-        "runtime_gather_output": runtime_gather_output,
         "scale_logits": scale_logits,
         "fp32_output": fp32_output,
         "mode": args.loss_type,
         "rollout_sampling_mask": rollout_sampling_mask,
+        "chunk_specs": chunk_specs,
     }
     primary_cat, kl_cat, ent_cat, anchor = _ChunkedLMHeadTrainFn.apply(hidden_bsh, w_param, meta)
-    row_counts: list[int] = [
-        h_c.size(0)
-        for h_c, _, _ in _iter_response_chunks(
-            hidden_bsh.detach(),
-            args=args,
-            unconcat_tokens=batch["unconcat_tokens"],
-            total_lengths=batch["total_lengths"],
-            response_lengths=batch["response_lengths"],
-            max_seq_lens=batch.get("max_seq_lens"),
-            include_response_indices=False,
-        )
-    ]
 
     with_entropy = bool(args.entropy_coef != 0 or args.observe_training_entropy)
     if args.loss_type == "score_centering":

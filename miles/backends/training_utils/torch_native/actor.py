@@ -50,6 +50,7 @@ FORWARD_ONLY_KEYS = [
     "total_lengths",
     "response_lengths",
     "max_seq_lens",
+    "rollout_temperatures",
 ]
 TRAIN_KEYS = FORWARD_ONLY_KEYS + [
     "log_probs",
@@ -221,6 +222,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
                 with_entropy=(store_prefix == ""),
                 max_seq_lens=batch.get("max_seq_lens"),
                 rollout_sampling_mask=get_rollout_sampling_masks(batch) if use_rollout_sampling_mask else None,
+                rollout_temperatures=batch.get("rollout_temperatures"),
             )
             entry = {f"{store_prefix}log_probs": result["log_probs"]}
             if "entropy" in result:

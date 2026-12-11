@@ -1,4 +1,5 @@
 from collections.abc import Callable
+import inspect
 import logging
 import os
 
@@ -14,12 +15,31 @@ def _get_rank():
     return dist.get_rank() if dist.is_initialized() else 0
 
 
+def _loader_accepts_direction(loader: Callable[..., torch.Tensor]) -> bool:
+    try:
+        sig = inspect.signature(loader)
+    except (TypeError, ValueError):
+        return False
+    pos_params = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if any(p.default is inspect.Parameter.empty for p in pos_params):
+        return True
+    if pos_params and pos_params[0].name == "direction":
+        return True
+    return False
+
+
 class Replay:
     def __init__(self, stream_idx: int | None = None):
         self.stream_idx = stream_idx
         self.forward_index = 0
         self.backward_index = 0
-        self.top_indices_list: list[torch.Tensor | Callable[[], torch.Tensor]] = []
+        self.top_indices_list: list[torch.Tensor | Callable[..., torch.Tensor]] = []
+        self._entry_takes_direction: list[bool] = []
+        self.reset_hooks: list[Callable[[], None]] = []
 
     def record(self, top_indices: torch.Tensor):
         nbytes = top_indices.numel() * top_indices.element_size()
@@ -29,11 +49,20 @@ class Replay:
         else:
             buf = top_indices.detach().to(device="cpu", copy=True)
         self.top_indices_list.append(buf)
+        self._entry_takes_direction.append(False)
 
-    def record_lazy(self, loader: Callable[[], torch.Tensor]):
+    def record_lazy(
+        self,
+        loader: Callable[..., torch.Tensor],
+        *,
+        reset_hook: Callable[[], None] | None = None,
+    ) -> None:
         self.top_indices_list.append(loader)
+        self._entry_takes_direction.append(_loader_accepts_direction(loader))
+        if reset_hook is not None:
+            self.reset_hooks.append(reset_hook)
 
-    def _resolve_entry(self, index: int, caller: str) -> torch.Tensor:
+    def _resolve_entry(self, index: int, caller: str, *, direction: str = "forward") -> torch.Tensor:
         if index >= len(self.top_indices_list):
             shapes = [
                 t.shape if isinstance(t, torch.Tensor) else f"lazy({type(t).__name__})"
@@ -44,29 +73,45 @@ class Replay:
                 f"len(top_indices_list)={len(self.top_indices_list)}, entries={shapes}"
             )
         entry = self.top_indices_list[index]
-        return entry() if callable(entry) else entry
+        if not callable(entry):
+            return entry
+        takes_dir = (
+            self._entry_takes_direction[index]
+            if index < len(self._entry_takes_direction)
+            else _loader_accepts_direction(entry)
+        )
+        return entry(direction) if takes_dir else entry()
 
     def pop_forward(self) -> torch.Tensor:
-        top_indices = self._resolve_entry(self.forward_index, "pop_forward")
+        top_indices = self._resolve_entry(self.forward_index, "pop_forward", direction="forward")
         self.forward_index += 1
         return top_indices.to(torch.cuda.current_device()) if torch.cuda.is_available() else top_indices
 
     def pop_backward(self) -> torch.Tensor:
-        top_indices = self._resolve_entry(self.backward_index, "pop_backward")
+        top_indices = self._resolve_entry(self.backward_index, "pop_backward", direction="backward")
         self.backward_index += 1
         return top_indices.to(torch.cuda.current_device()) if torch.cuda.is_available() else top_indices
 
+    def _invoke_reset_hooks(self) -> None:
+        for hook in self.reset_hooks:
+            hook()
+
     def clear(self):
+        self._invoke_reset_hooks()
         self.forward_index = 0
         self.backward_index = 0
         self.top_indices_list = []
+        self._entry_takes_direction = []
+        self.reset_hooks = []
 
     def clear_forward(self):
         self.forward_index = 0
+        self._invoke_reset_hooks()
 
     def rewind(self):
         self.forward_index = 0
         self.backward_index = 0
+        self._invoke_reset_hooks()
 
 
 class BaseReplayManager:

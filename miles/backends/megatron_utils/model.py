@@ -342,6 +342,7 @@ def forward_only(
             "response_lengths",
             "max_seq_lens",
             "witness_ids",
+            "rollout_temperatures",
         ]
         if use_rollout_sampling_mask:
             forward_only_keys.extend(["rollout_sampling_mask_ids", "rollout_sampling_mask_offsets"])
@@ -382,6 +383,7 @@ def forward_only(
                 with_entropy=args.use_rollout_entropy,
                 max_seq_lens=batch.get("max_seq_lens", None),
                 rollout_sampling_mask=rollout_sampling_mask,
+                rollout_temperatures=batch.get("rollout_temperatures"),
                 fp32_output=fp32_output,
             )
 
@@ -418,6 +420,8 @@ def forward_only(
         )
         if use_rollout_sampling_mask:
             callback_kwargs["rollout_sampling_mask"] = rollout_sampling_mask
+        if batch.get("rollout_temperatures") is not None and f is get_log_probs_and_entropy:
+            callback_kwargs["rollout_temperatures"] = batch["rollout_temperatures"]
 
         return output_tensor, partial(f, **callback_kwargs)
 
@@ -522,6 +526,7 @@ def run_forward_backward_pass(
                 "witness_ids",
                 "opd_reverse_kl",
                 "rollout_mask_sums",
+                "rollout_temperatures",
                 "loss_weights",
                 "target_tokens",
                 "sample_indices",

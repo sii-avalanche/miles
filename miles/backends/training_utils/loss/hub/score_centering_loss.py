@@ -11,7 +11,10 @@ from miles.backends.training_utils.data.context_parallel import (
     get_local_response_loss_masks,
     slice_log_prob_with_cp,
 )
-from miles.backends.training_utils.loss.hub.logit_processors import _iter_response_chunks
+from miles.backends.training_utils.loss.hub.logit_processors import (
+    _iter_response_chunks,
+    resolve_sample_temperature,
+)
 from miles.backends.training_utils.loss.hub.math_utils import compute_approx_kl
 from miles.backends.training_utils.loss.hub.score_centering import (
     ScoreCenteringInputs,
@@ -54,6 +57,7 @@ def _candidate_log_probs(args: Namespace, batch: RolloutBatch, logits: torch.Ten
     support_only = replay and not args.use_kl_loss
     if with_entropy:
         result["entropy"] = []
+    rollout_temperatures = batch.get("rollout_temperatures")
     chunks = _iter_response_chunks(
         logits,
         args=args,
@@ -62,8 +66,10 @@ def _candidate_log_probs(args: Namespace, batch: RolloutBatch, logits: torch.Ten
         response_lengths=batch["response_lengths"],
         max_seq_lens=batch.get("max_seq_lens"),
         include_response_indices=True,
+        rollout_temperatures=rollout_temperatures,
     )
     for i, (chunk, tokens, indices) in enumerate(chunks):
+        sample_temp = resolve_sample_temperature(args, rollout_temperatures, i)
         indices = torch.as_tensor(list(indices), dtype=torch.long)
         ids = _candidate_ids(batch, i, indices).to(logits.device)
         ids = torch.cat((tokens.unsqueeze(-1), ids), dim=-1)
@@ -72,7 +78,7 @@ def _candidate_log_probs(args: Namespace, batch: RolloutBatch, logits: torch.Ten
             ids,
             group=parallel.tp.group if parallel.tp.size > 1 else None,
             vocab_size=getattr(args, "vocab_size", None),
-            temperature=args.rollout_temperature,
+            temperature=sample_temp,
             chunk_size=args.log_probs_chunk_size,
             with_entropy=with_entropy and (not replay or support_only),
             sampling_support=support_only,

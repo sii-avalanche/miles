@@ -14,6 +14,19 @@ from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.sampling_mask import RolloutSamplingMask
 
 
+def resolve_sample_temperature(
+    args: Namespace,
+    rollout_temperatures: Sequence[float] | torch.Tensor | None,
+    sample_index: int,
+) -> float:
+    """Resolve sampling temperature for ``sample_index``, falling back to ``args.rollout_temperature``."""
+    if rollout_temperatures is not None:
+        val = rollout_temperatures[sample_index]
+        if val is not None:
+            return float(val.item() if isinstance(val, torch.Tensor) else val)
+    return float(args.rollout_temperature)
+
+
 def _iter_response_chunks(
     logits: torch.Tensor,
     *,
@@ -23,6 +36,7 @@ def _iter_response_chunks(
     response_lengths: list[int],
     max_seq_lens: list[int] | None = None,
     include_response_indices: bool,
+    rollout_temperatures: Sequence[float] | torch.Tensor | None = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor, Sequence[int]]]:
     """Yield response logits, tokens, and original response indices per sample.
 
@@ -61,13 +75,20 @@ def _iter_response_chunks(
         assert max_seq_lens is not None
         logits = logits.view(-1, logits.size(-1))
 
+    per_sample_true_on_policy_temp = False
     if args.true_on_policy_mode:
-        if logits.size(-1) > 1 and args.rollout_temperature > 0 and args.rollout_temperature != 1.0:
-            logits = logits.div(args.rollout_temperature)
-        if getattr(args, "bf16", False):
-            logits = logits.to(torch.bfloat16)
-        elif getattr(args, "fp16", False):
-            logits = logits.to(torch.float16)
+        if logits.size(-1) > 1 and rollout_temperatures is not None:
+            per_sample_true_on_policy_temp = any(
+                resolve_sample_temperature(args, rollout_temperatures, idx) != float(args.rollout_temperature)
+                for idx in range(len(unconcat_tokens))
+            )
+        if not per_sample_true_on_policy_temp:
+            if logits.size(-1) > 1 and args.rollout_temperature > 0 and args.rollout_temperature != 1.0:
+                logits = logits.div(args.rollout_temperature)
+            if getattr(args, "bf16", False):
+                logits = logits.to(torch.bfloat16)
+            elif getattr(args, "fp16", False):
+                logits = logits.to(torch.float16)
 
     parallel_state = get_parallel_state()
     cp_size = parallel_state.cp.size
@@ -165,6 +186,15 @@ def _iter_response_chunks(
 
         seq_start += total_length
 
+        if per_sample_true_on_policy_temp:
+            t_i = resolve_sample_temperature(args, rollout_temperatures, i)
+            if logits_chunk.size(-1) > 1 and t_i > 0 and t_i != 1.0:
+                logits_chunk = logits_chunk / t_i
+            if getattr(args, "bf16", False):
+                logits_chunk = logits_chunk.to(torch.bfloat16)
+            elif getattr(args, "fp16", False):
+                logits_chunk = logits_chunk.to(torch.float16)
+
         if include_response_indices:
             assert len(response_indices) == tokens_chunk.size(0)
         yield logits_chunk, tokens_chunk, response_indices
@@ -204,6 +234,7 @@ def get_log_probs_and_entropy(
     non_loss_data: bool = True,
     max_seq_lens: list[int] | None = None,
     rollout_sampling_mask: Sequence[RolloutSamplingMask] | None = None,
+    rollout_temperatures: Sequence[float] | torch.Tensor | None = None,
 ) -> dict[str, list[torch.Tensor]]:
     """Compute per-token log-probabilities (and optionally entropy) on responses.
 
@@ -251,8 +282,10 @@ def get_log_probs_and_entropy(
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
         include_response_indices=rollout_sampling_mask is not None,
+        rollout_temperatures=rollout_temperatures,
     )
     for sample_index, (logits_chunk, tokens_chunk, response_indices) in enumerate(response_chunks):
+        sample_temp = resolve_sample_temperature(args, rollout_temperatures, sample_index)
         sampling_mask = None
         if rollout_sampling_mask is not None:
             sampling_mask = build_local_sampling_mask(
@@ -269,7 +302,7 @@ def get_log_probs_and_entropy(
                 tokens_chunk.unsqueeze(-1),
                 group=parallel_state.tp.group if parallel_state.tp.size > 1 else None,
                 vocab_size=getattr(args, "vocab_size", None),
-                temperature=args.rollout_temperature,
+                temperature=sample_temp,
                 chunk_size=args.log_probs_chunk_size,
                 with_entropy=with_entropy,
             )
@@ -286,7 +319,7 @@ def get_log_probs_and_entropy(
                 true_on_policy=args.true_on_policy_mode,
                 vocab_size=getattr(args, "vocab_size", None),
                 sampling_mask=sampling_mask,
-                temperature=1.0 if args.true_on_policy_mode else args.rollout_temperature,
+                temperature=1.0 if args.true_on_policy_mode else sample_temp,
                 debug_unified_grad_fused_logprob=args.debug_unified_grad_fused_logprob,
             )
 

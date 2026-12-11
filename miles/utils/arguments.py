@@ -593,6 +593,12 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "--log-probs-chunk-size", type=int, default=-1, help="Chunk size to compute log probs to save memory"
             )
             parser.add_argument(
+                "--lm-head-chunk-size",
+                type=int,
+                default=-1,
+                help="Token chunk size for GPTModel output_processor chunked LM head projection + logprob/loss (<=0 disables).",
+            )
+            parser.add_argument(
                 "--indep-dp",
                 action="store_true",
                 default=False,
@@ -2215,6 +2221,12 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "The file will be saved to `save_debug_rollout_data.format(rollout_id)`, "
                     "so the template must contain the `{rollout_id}` placeholder."
                 ),
+            )
+            parser.add_argument(
+                "--skip-weight-checksum",
+                action="store_true",
+                default=False,
+                help="Skip post-sync inference engine weight checksum audit RPCs.",
             )
             parser.add_argument(
                 "--save-debug-trajectory-data",
@@ -4065,7 +4077,9 @@ def miles_validate_args(args):
 
     if args.use_rollout_indexer_replay:
         args.use_indexer_replay = True
-        assert args.context_parallel_size == 1, "indexer replay does not support context parallelism yet"
+        assert (
+            args.context_parallel_size == 1 or args.allgather_cp
+        ), "indexer replay with context_parallel_size > 1 requires --allgather-cp"
 
     if args.eval_max_context_len is None:
         logger.info(
