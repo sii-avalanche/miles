@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import copy
 import gc
@@ -6,7 +7,7 @@ import logging
 import os
 import time
 from argparse import Namespace
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from math import isfinite
@@ -95,7 +96,18 @@ class AvaCoreRollout:
         self._verifier_timeout_as_failure = bool(
             isinstance(base_scorer, Mapping) and base_scorer.get("timeout_as_failure", False)
         )
-        self.turn_reward = bool(scorer and scorer.get("turn_reward") is not None)
+        turn_reward_raw = scorer.get("turn_reward") if isinstance(scorer, Mapping) else None
+        if turn_reward_raw is not None:
+            from ava_core.rewards.audited import TurnReward
+
+            self.turn_reward_cfg = (
+                turn_reward_raw
+                if isinstance(turn_reward_raw, TurnReward)
+                else conv.structure(turn_reward_raw, TurnReward)
+            )
+        else:
+            self.turn_reward_cfg = None
+        self.turn_reward = self.turn_reward_cfg is not None
         if self.turn_reward and args.advantage_estimator != "grpo":
             raise ValueError("turn_reward requires GRPO")
         self.recording = interpolated(self.config["record"]) if "record" in self.config else None
@@ -259,6 +271,7 @@ class AvaCoreRollout:
         sampling_params: dict[str, Any],
         *,
         evaluation: bool = False,
+        rollout_id: int | None = None,
     ) -> list[Sample]:
         if self.grouped:
             raise ValueError("A group reward scores whole groups; it cannot score a single sample")
@@ -280,7 +293,9 @@ class AvaCoreRollout:
                                 attempt=attempt,
                                 queue_waits=queue_waits,
                             )
-                            rolled = await self.rollout(sample, sampling_params, evaluation=evaluation)
+                            rolled = await self.rollout(
+                                sample, sampling_params, evaluation=evaluation, rollout_id=rollout_id
+                            )
                             if rolled is None:
                                 abort_reason = "finish_reason_abort"
                                 sample.status = Sample.Status.ABORTED
@@ -488,10 +503,16 @@ class AvaCoreRollout:
         *,
         evaluation: bool = False,
         sample_done_callback: Any = None,
+        rollout_id: int | None = None,
     ) -> list[list[Sample]] | list[Sample]:
         try:
             return await self._generate_group_impl(
-                group, sampling_params, state, evaluation=evaluation, sample_done_callback=sample_done_callback
+                group,
+                sampling_params,
+                state,
+                evaluation=evaluation,
+                sample_done_callback=sample_done_callback,
+                rollout_id=rollout_id,
             )
         except Exception as _exc:
             import traceback as _tb
@@ -506,6 +527,7 @@ class AvaCoreRollout:
         *,
         evaluation: bool = False,
         sample_done_callback: Any = None,
+        rollout_id: int | None = None,
     ) -> list[list[Sample]] | list[Sample]:
         sink = None if evaluation else TrajectoryLifecycle().sink
         semaphore = getattr(state, "semaphore", None) or state.generate_fn_semaphore
@@ -530,7 +552,9 @@ class AvaCoreRollout:
                                         break
                                     reason = None
                                     try:
-                                        candidate = await self.rollout(sample, params, evaluation=evaluation)
+                                        candidate = await self.rollout(
+                                            sample, params, evaluation=evaluation, rollout_id=rollout_id
+                                        )
                                         if candidate is None:
                                             fail_reason = "finish_reason_abort"
                                             break
@@ -661,26 +685,39 @@ class AvaCoreRollout:
                     self._monitor_finish_sample(sample, aborted=is_aborted, reason=group_abort_reason)
 
     async def rollout(
-        self, sample: Sample, sampling_params: dict[str, Any], *, evaluation: bool
+        self,
+        sample: Sample,
+        sampling_params: dict[str, Any],
+        *,
+        evaluation: bool,
+        rollout_id: int | None = None,
     ) -> tuple[Row, tuple[Trace, ...], dict[str, Any]] | None:
         row = Row(
             {**sample.metadata, "prompt": sample.prompt, "label": sample.label},
             key=lambda _: sample.index,
         )
         eff_temp = float(sampling_params.get("temperature", self.args.rollout_temperature))
-        if not evaluation and getattr(self.args, "rollout_temperature_schedule", "none") != "none":
-            from miles.utils.temperature_schedule import compute_rollout_temperature
+        if not evaluation:
+            if getattr(self.args, "rollout_temperature_schedule", "none") != "none":
+                from miles.utils.temperature_schedule import compute_rollout_temperature
 
-            step_hint = sample.metadata.get("rollout_id")
-            if step_hint is None:
-                step_hint = getattr(self, "_current_rollout_id", None)
-            eff_temp = compute_rollout_temperature(
-                self.args,
-                step=step_hint,
-                observed_entropy=getattr(self, "_observed_entropy", None),
-            )
-            sampling_params = {**sampling_params, "temperature": eff_temp}
-            sample.metadata["sampling_temperature"] = eff_temp
+                step_hint = rollout_id
+                if step_hint is None and isinstance(sample.metadata, Mapping):
+                    step_hint = sample.metadata.get("rollout_id")
+                if step_hint is None and self._latest_weight_version is not None:
+                    wv_str = str(self._latest_weight_version)
+                    if wv_str.isdigit():
+                        step_hint = int(wv_str)
+                eff_temp = float(
+                    compute_rollout_temperature(
+                        self.args,
+                        step=step_hint,
+                        observed_entropy=getattr(self, "_observed_entropy", None),
+                    )
+                )
+                sampling_params = {**sampling_params, "temperature": eff_temp}
+                sample.metadata["sampling_temperature"] = eff_temp
+            sample.sampling_temperature = eff_temp
         replay = {
             **({"return_routed_experts": True} if self.args.use_rollout_routing_replay else {}),
             **({"return_indexer_topk": True} if getattr(self.args, "use_rollout_indexer_replay", False) else {}),
@@ -796,9 +833,14 @@ class AvaCoreRollout:
             elif isinstance(audit_meta, Mapping) and "turn_tags" in audit_meta:
                 from ava_core.rewards.audited import resolve_turn_tags
 
+                turn_cfg = getattr(self, "turn_reward_cfg", None) or (
+                    self.turn_reward if hasattr(self.turn_reward, "weight") else None
+                )
+                if turn_cfg is None:
+                    raise ValueError("turn_reward is enabled without TurnReward configuration")
                 turn_tags = await asyncio.to_thread(resolve_turn_tags, traces, audit_meta)
                 turn_scores = {
-                    node: self.turn_reward.weight * sum(self.turn_reward.tag_scores.get(t, 0.0) for t in tags)
+                    node: turn_cfg.weight * sum(turn_cfg.tag_scores.get(t, 0.0) for t in tags)
                     for node, tags in turn_tags.items()
                 }
             else:
@@ -822,6 +864,12 @@ class AvaCoreRollout:
                 raise ValueError("Training requires token-level segments for every generated turn")
             if generated - owned:
                 member_sample = copy.deepcopy(sample)
+                if not evaluation:
+                    resolved_temp = sampling_params.get(
+                        "temperature", getattr(sample, "sampling_temperature", None)
+                    )
+                    if resolved_temp is not None:
+                        member_sample.sampling_temperature = float(resolved_temp)
                 if gar_factor is not None:
                     member_sample.metadata = dict(member_sample.metadata or {})
                     member_sample.metadata["gar_quality_factor"] = gar_factor
@@ -959,7 +1007,12 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         rollout = state.avacore = AvaCoreRollout(input.args, input.args.avacore_config)
     try:
         return GenerateFnOutput(
-            samples=await rollout.generate(input.sample, input.sampling_params, evaluation=input.evaluation)
+            samples=await rollout.generate(
+                input.sample,
+                input.sampling_params,
+                evaluation=input.evaluation,
+                rollout_id=input.rollout_id,
+            )
         )
     except Exception:
         logger.exception("[avacore_rollout] generate() raised an exception")
@@ -1073,6 +1126,10 @@ def filled(
             routed = routed[: (length - 1) * row]
         sample.rollout_routed_experts = routed.reshape(length - 1, args.num_layers, args.moe_router_topk)
     if getattr(args, "use_rollout_indexer_replay", False) and sample.status != Sample.Status.ABORTED:
+        if any(getattr(s, "is_generated", False) and "indexer_topk" not in s.metadata for s in segments):
+            raise ValueError(
+                "Inconsistent multi-turn indexer_topk: one or more generated segments lack 'indexer_topk'"
+            )
         idx_segs = [s for s in segments if "indexer_topk" in s.metadata]
         assert (
             idx_segs
@@ -1108,49 +1165,7 @@ def filled(
                     "Ensure SGLANG_INDEXER_REPLAY_DIR is exported to all SGLang engine workers so large indexer "
                     "tensors are written to GPFS rather than shipped through Ray Object Store."
                 )
-            # SGLang returns full-sequence indexer_topk on the final turn (or per-turn chunks if start_len is supported).
-            # Use the last segment's payload if it already covers the full sequence, otherwise concatenate chunks.
-            last_buf = idx_segs[-1].metadata["indexer_topk"]
-            last_arr = np.frombuffer(
-                last_buf if isinstance(last_buf, bytes) else pybase64.b64decode(last_buf), dtype=np.int32
-            )
-            num_idx_layers = (
-                idx_segs[-1].metadata.get("indexer_topk_num_layers")
-                or getattr(args, "rollout_indexer_topk_num_streams", None)
-            )
-            if num_idx_layers is None:
-                ratios = getattr(args, "csa_compress_ratios", None)
-                if isinstance(ratios, str):
-                    ratios = eval(ratios)
-                if ratios and 4 in ratios:
-                    num_idx_layers = sum(1 for r in ratios if r == 4)
-                else:
-                    num_idx_layers = args.num_layers
-            topk = getattr(args, "dsa_indexer_topk", None) or (last_arr.size // ((length - 1) * num_idx_layers))
-            row = num_idx_layers * topk
-            target_size = (length - 1) * row
-            if last_arr.size >= target_size:
-                idx_arr = last_arr[:target_size]
-            else:
-                concat_arr = np.frombuffer(
-                    b"".join(
-                        s.metadata["indexer_topk"]
-                        if isinstance(s.metadata["indexer_topk"], bytes)
-                        else pybase64.b64decode(s.metadata["indexer_topk"])
-                        for s in idx_segs
-                    ),
-                    dtype=np.int32,
-                )
-                if concat_arr.size in (target_size, length * row):
-                    idx_arr = concat_arr[:target_size]
-                else:
-                    # SGLang returns full-sequence indexer_topk up to the last assistant turn;
-                    # trailing user/tool tokens after the last assistant turn have loss_mask=0,
-                    # so pad the tail with -1 to match (length - 1, num_idx_layers, topk).
-                    idx_arr = np.full(target_size, -1, dtype=np.int32)
-                    n_copy = min(last_arr.size, target_size)
-                    idx_arr[:n_copy] = last_arr[:n_copy]
-            sample.rollout_indexer_topk = idx_arr.reshape(length - 1, num_idx_layers, topk)
+            sample.rollout_indexer_topk = _assemble_inline_indexer_topk(args, segments, length)
     sample.multimodal_train_inputs = training_images(segments)
     sample.reward = reward
     if not evaluation and sample.status != Sample.Status.ABORTED:
@@ -1193,13 +1208,193 @@ def _maybe_malloc_trim(every: int = 32) -> None:
         _run_trim()
 
 
+def _resolve_num_indexer_layers(args: Namespace, idx_segs: Sequence[Any]) -> int:
+    num_idx_layers = (
+        next(
+            (
+                int(s.metadata["indexer_topk_num_layers"])
+                for s in reversed(idx_segs)
+                if s.metadata.get("indexer_topk_num_layers")
+            ),
+            None,
+        )
+        or getattr(args, "rollout_indexer_topk_num_streams", None)
+    )
+    if num_idx_layers is None:
+        ratios = getattr(args, "csa_compress_ratios", None)
+        if ratios is None:
+            ratios = ((getattr(args, "avacore_config", None) or {}).get("model") or {}).get("csa_compress_ratios")
+        if isinstance(ratios, str):
+            ratios = ast.literal_eval(ratios)
+        if ratios and 4 in ratios:
+            num_idx_layers = sum(1 for r in ratios if r == 4)
+        else:
+            num_idx_layers = int(args.num_layers)
+    num_idx_layers = int(num_idx_layers)
+    if num_idx_layers <= 0:
+        raise ValueError(f"Invalid num_idx_layers={num_idx_layers} for indexer_topk")
+    return num_idx_layers
+
+
+def _assemble_inline_indexer_topk(args: Namespace, segments: Sequence[Any], length: int) -> np.ndarray:
+    """Assemble multi-turn inline binary/base64 indexer_topk chunks into [length - 1, num_idx_layers, topk].
+
+    Validates that every generated segment carries ``indexer_topk``, decodes and concatenates
+    incremental per-turn chunks (honoring ``indexer_topk_start_len`` / ``indexer_topk_rows``
+    from AvaCore when present, or contiguous segment token lengths), and pads ``-1`` only for
+    trailing ungenerated user/tool tokens after the final assistant segment.
+    """
+    if length <= 1:
+        raise ValueError(f"Cannot assemble indexer_topk for sequence length={length} <= 1")
+
+    seg_spans: list[tuple[Any, int, int]] = []
+    offset = 0
+    for seg in segments:
+        seg_len = len(seg.tokens)
+        seg_spans.append((seg, offset, offset + seg_len))
+        offset += seg_len
+
+    if any(getattr(seg, "is_generated", False) and "indexer_topk" not in seg.metadata for seg, _, _ in seg_spans):
+        raise ValueError("Inconsistent multi-turn indexer_topk: one or more generated segments lack 'indexer_topk'")
+
+    idx_entries = [(seg, start, end) for seg, start, end in seg_spans if "indexer_topk" in seg.metadata]
+    if not idx_entries:
+        raise ValueError("Indexer replay enabled but no segment carries 'indexer_topk' metadata")
+
+    idx_segs = [seg for seg, _, _ in idx_entries]
+    last_idx_seg_end = idx_entries[-1][2]
+    captured_end = last_idx_seg_end - 1
+    if captured_end <= 0:
+        raise ValueError(f"Invalid captured prefix length ({last_idx_seg_end}) for indexer_topk")
+
+    num_idx_layers = _resolve_num_indexer_layers(args, idx_segs)
+
+    seg_arrs: list[np.ndarray] = []
+    for turn_i, seg in enumerate(idx_segs):
+        raw_buf = seg.metadata["indexer_topk"]
+        buf = raw_buf if isinstance(raw_buf, bytes) else pybase64.b64decode(raw_buf)
+        if len(buf) % 4 != 0:
+            raise ValueError(
+                f"Turn {turn_i} indexer_topk byte length ({len(buf)}) is not divisible by 4 (int32)"
+            )
+        seg_arrs.append(np.frombuffer(buf, dtype=np.int32))
+
+    concat_arr = seg_arrs[0] if len(seg_arrs) == 1 else np.concatenate(seg_arrs, axis=0)
+    has_any_start_len = any("indexer_topk_start_len" in seg.metadata for seg in idx_segs)
+    if has_any_start_len and not all("indexer_topk_start_len" in seg.metadata for seg in idx_segs):
+        raise ValueError("Inconsistent multi-turn indexer_topk: mixed presence of 'indexer_topk_start_len'")
+    has_all_rows = all("indexer_topk_rows" in seg.metadata for seg in idx_segs)
+
+    is_full_snapshot = (
+        len(idx_segs) > 1
+        and idx_segs[-1].metadata.get("indexer_topk_start_len") == 0
+        and (
+            not has_all_rows
+            or int(idx_segs[-1].metadata["indexer_topk_rows"]) in (captured_end, last_idx_seg_end)
+        )
+    )
+    active_arr = seg_arrs[-1] if is_full_snapshot else concat_arr
+    if has_all_rows:
+        captured_rows = (
+            int(idx_segs[-1].metadata["indexer_topk_rows"])
+            if is_full_snapshot
+            else sum(int(seg.metadata["indexer_topk_rows"]) for seg in idx_segs)
+        )
+    else:
+        captured_rows = captured_end
+
+    configured_topk = (
+        getattr(args, "dsa_indexer_topk", None)
+        or ((getattr(args, "avacore_config", None) or {}).get("model") or {}).get("dsa_indexer_topk")
+    )
+    if configured_topk is not None:
+        topk = int(configured_topk)
+    else:
+        if captured_rows > 0 and active_arr.size % (captured_rows * num_idx_layers) == 0:
+            topk = active_arr.size // (captured_rows * num_idx_layers)
+        elif active_arr.size % (last_idx_seg_end * num_idx_layers) == 0:
+            topk = active_arr.size // (last_idx_seg_end * num_idx_layers)
+        elif len(seg_arrs) > 1 and seg_arrs[-1].size % (captured_end * num_idx_layers) == 0:
+            topk = seg_arrs[-1].size // (captured_end * num_idx_layers)
+        else:
+            topk = active_arr.size // max(1, captured_rows * num_idx_layers)
+
+    if topk <= 0:
+        raise ValueError(
+            f"Unable to resolve positive dsa_indexer_topk (got {topk}, total_ints={active_arr.size}, "
+            f"captured_rows={captured_rows}, num_idx_layers={num_idx_layers})"
+        )
+
+    row_width = num_idx_layers * topk
+    for turn_i, (seg, arr) in enumerate(zip(idx_segs, seg_arrs, strict=True)):
+        if arr.size % row_width != 0:
+            raise ValueError(
+                f"Turn {turn_i} indexer_topk size ({arr.size}) is not an exact multiple of "
+                f"num_idx_layers * topk ({num_idx_layers} * {topk} = {row_width})"
+            )
+        seg_rows = arr.size // row_width
+        meta_rows = seg.metadata.get("indexer_topk_rows")
+        if meta_rows is not None and int(meta_rows) != seg_rows:
+            raise ValueError(
+                f"Turn {turn_i} indexer_topk_rows metadata ({meta_rows}) != decoded rows ({seg_rows})"
+            )
+
+    if is_full_snapshot:
+        last_rows = seg_arrs[-1].size // row_width
+        if last_rows not in (captured_end, last_idx_seg_end):
+            raise ValueError(
+                f"Final-turn snapshot indexer_topk rows ({last_rows}) do not match captured length ({captured_end})"
+            )
+        assembled = seg_arrs[-1][: captured_end * row_width]
+    elif has_any_start_len:
+        expected_start = 0
+        for turn_i, (seg, arr) in enumerate(zip(idx_segs, seg_arrs, strict=True)):
+            start_len = int(seg.metadata["indexer_topk_start_len"])
+            if start_len != expected_start:
+                raise ValueError(
+                    f"Non-contiguous indexer_topk_start_len at turn {turn_i}: "
+                    f"expected {expected_start}, got {start_len}"
+                )
+            expected_start += arr.size // row_width
+        if expected_start not in (captured_end, last_idx_seg_end):
+            raise ValueError(
+                f"Assembled multi-turn indexer_topk rows ({expected_start}) do not match "
+                f"captured prefix/turn length ({captured_end})"
+            )
+        assembled = concat_arr[: captured_end * row_width]
+    else:
+        concat_rows = concat_arr.size // row_width
+        if concat_rows in (captured_end, last_idx_seg_end):
+            assembled = concat_arr[: captured_end * row_width]
+        elif len(seg_arrs) > 1 and (seg_arrs[-1].size // row_width) in (captured_end, last_idx_seg_end):
+            assembled = seg_arrs[-1][: captured_end * row_width]
+        else:
+            raise ValueError(
+                f"Concatenated indexer_topk rows ({concat_rows}) do not match captured prefix/turn length ({captured_end})"
+            )
+
+    target_rows = length - 1
+    if captured_end >= target_rows:
+        idx_arr = assembled[: target_rows * row_width].copy()
+    else:
+        # Only pad -1 for trailing ungenerated user/tool tokens after the final assistant segment.
+        idx_arr = np.full(target_rows * row_width, -1, dtype=np.int32)
+        idx_arr[: captured_end * row_width] = assembled
+    return idx_arr.reshape(target_rows, num_idx_layers, topk)
+
+
 def _with_sampling_metadata(args: Namespace, sample: Sample, segments, messages) -> Sample:
     """Return a sample with native sampling metadata, leaving the input sample untouched."""
     k, mode = args.rollout_top_logprobs_num, args.rollout_sampling_logprobs_mode
     support = mode == "support"
+    eff_temp = getattr(sample, "sampling_temperature", None)
+    if eff_temp is None and isinstance(sample.metadata, Mapping):
+        eff_temp = sample.metadata.get("sampling_temperature")
+    if eff_temp is None:
+        eff_temp = args.rollout_temperature
     contract = dict(
         count=args.rollout_top_logprobs_num,
-        temperature=args.rollout_temperature,
+        temperature=eff_temp,
         top_p=args.rollout_top_p,
         top_k=args.rollout_top_k,
         mode=args.rollout_sampling_logprobs_mode,

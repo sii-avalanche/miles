@@ -140,7 +140,7 @@ class GenerateState(metaclass=SingletonMeta):
         self.pendings = set()
         self.aborted = False
 
-    def submit_generate_tasks(self, samples: list[list[Sample]]) -> None:
+    def submit_generate_tasks(self, samples: list[list[Sample]], *, rollout_id: int | None = None) -> None:
         for group in samples:
             self.pendings.add(
                 asyncio.create_task(
@@ -150,6 +150,7 @@ class GenerateState(metaclass=SingletonMeta):
                         group,
                         sampling_params=self.sampling_params.copy(),
                         evaluation=False,
+                        rollout_id=rollout_id,
                     )
                 )
             )
@@ -313,6 +314,8 @@ async def generate_and_rm(
     sampling_params: dict[str, Any],
     evaluation: bool = False,
     timeout=None,
+    *,
+    rollout_id: int | None = None,
 ) -> Sample | list[Sample]:
     # mask previous off-policy generation for partial rollout
     if args.partial_rollout and args.mask_offpolicy_in_partial_rollout and sample.response_length > 0:
@@ -353,10 +356,18 @@ async def generate_and_rm(
 
             generate_fn = load_generate_function(custom_func_path) if custom_func_path else None
             if state.avacore is not None:
-                generated = await state.avacore.generate(sample, sampling_params)
+                generated = await state.avacore.generate(
+                    sample, sampling_params, evaluation=evaluation, rollout_id=rollout_id
+                )
             elif generate_fn is not None:
                 output = await generate_fn(
-                    GenerateFnInput(state=state, sample=sample, sampling_params=sampling_params, evaluation=evaluation)
+                    GenerateFnInput(
+                        state=state,
+                        sample=sample,
+                        sampling_params=sampling_params,
+                        evaluation=evaluation,
+                        rollout_id=rollout_id,
+                    )
                 )
                 generated = output.samples
             else:
@@ -391,7 +402,13 @@ async def generate_and_rm(
 
 
 async def generate_and_rm_group(
-    args: Namespace, group: list[Sample], sampling_params: dict[str, Any], evaluation: bool = False, timeout=None
+    args: Namespace,
+    group: list[Sample],
+    sampling_params: dict[str, Any],
+    evaluation: bool = False,
+    timeout=None,
+    *,
+    rollout_id: int | None = None,
 ) -> list[Sample]:
     state = GenerateState(args)
 
@@ -413,10 +430,14 @@ async def generate_and_rm_group(
         member_sampling_params.append(current_sampling_params)
 
     if state.avacore is not None and state.avacore.grouped:
-        return await state.avacore.generate_group(group, member_sampling_params, state)
+        return await state.avacore.generate_group(
+            group, member_sampling_params, state, evaluation=evaluation, rollout_id=rollout_id
+        )
 
     tasks = [
-        asyncio.create_task(generate_and_rm(args, sample, params, evaluation=evaluation, timeout=timeout))
+        asyncio.create_task(
+            generate_and_rm(args, sample, params, evaluation=evaluation, timeout=timeout, rollout_id=rollout_id)
+        )
         for sample, params in zip(group, member_sampling_params, strict=True)
     ]
 
@@ -522,7 +543,7 @@ async def generate_rollout_async(
         while state.remaining_batch_size < target_data_size:
             # get samples from the buffer and submit the generation requests.
             samples = data_source(args.over_sampling_batch_size)
-            state.submit_generate_tasks(samples)
+            state.submit_generate_tasks(samples, rollout_id=rollout_id)
 
         # wait for the generation to finish
         done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)

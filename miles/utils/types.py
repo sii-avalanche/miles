@@ -90,6 +90,7 @@ class Sample:
     # Per-response-token turn scores in raw outcome reward units. None disables weighting.
     turn_advantage_offsets: list[float] | None = field(default=None, kw_only=True)
     rollout_log_probs: list[float] | None = None  # Log probabilities from rollout engine
+    sampling_temperature: float | None = None  # Effective per-sample rollout sampling temperature
     rollout_topk_token_ids: numpy.ndarray | None = None  # [response_length, k], int32; -1 pads unused slots
     rollout_topk_log_probs: numpy.ndarray | None = None  # [response_length, k], float32; -inf pads unused slots
     rollout_sampling_mask: RolloutSamplingMask | None = None
@@ -419,6 +420,9 @@ class Sample:
         self.weight_versions = []
         self.turn_advantage_offsets = None
         self.rollout_log_probs = None
+        self.sampling_temperature = None
+        if isinstance(self.metadata, dict):
+            self.metadata.pop("sampling_temperature", None)
         self.rollout_topk_token_ids = None
         self.rollout_topk_log_probs = None
         self.rollout_sampling_mask = None

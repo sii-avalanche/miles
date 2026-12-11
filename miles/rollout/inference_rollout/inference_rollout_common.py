@@ -66,6 +66,8 @@ async def generate_and_rm(
     sample: Sample | list[Sample],
     sampling_params: dict[str, Any],
     evaluation: bool = False,
+    *,
+    rollout_id: int | None = None,
 ) -> Sample | list[Sample]:
     args = state.args
 
@@ -105,6 +107,7 @@ async def generate_and_rm(
                     sample=sample,
                     sampling_params=deepcopy(sampling_params),
                     evaluation=evaluation,
+                    rollout_id=rollout_id,
                 )
             )
             sample = output.samples
@@ -146,6 +149,8 @@ async def generate_and_rm_group(
     sampling_params: dict[str, Any],
     evaluation: bool = False,
     sample_done_callback: Callable[[], None] | None = None,
+    *,
+    rollout_id: int | None = None,
 ) -> list[Sample]:
     args = state.args
 
@@ -172,6 +177,7 @@ async def generate_and_rm_group(
             state,
             evaluation=evaluation,
             sample_done_callback=sample_done_callback,
+            rollout_id=rollout_id,
         )
 
     save_incremental = (not evaluation) and (getattr(args, "save_debug_rollout_data", None) is not None)
@@ -233,6 +239,24 @@ async def generate_and_rm_group(
         except Exception as exc:
             logger.warning(f"{log_prefix} Failed loading partial prompt progress for prompt_key={prompt_key}: {exc}")
 
+    save_lock = asyncio.Lock()
+    pending_save_tasks: set[asyncio.Task] = set()
+
+    async def _save_prompt_progress_async(snapshot: list[Sample]) -> None:
+        try:
+            from miles.ray.rollout.debug_data import save_debug_rollout_prompt_progress
+
+            async with save_lock:
+                await asyncio.to_thread(
+                    save_debug_rollout_prompt_progress,
+                    args,
+                    snapshot,
+                    prompt_key=prompt_key,
+                    target_size=target_group_size,
+                )
+        except Exception as exc:
+            logger.warning(f"{log_prefix} Failed incremental per-sample prompt save: {exc}")
+
     def _on_task_done(done_task: asyncio.Task) -> None:
         nonlocal has_nonzero_var
         if sample_done_callback is not None:
@@ -255,16 +279,11 @@ async def generate_and_rm_group(
                 if len(vals) >= 2 and (max(vals) - min(vals)) > 1e-9:
                     has_nonzero_var = True
             if has_nonzero_var:
-                from miles.ray.rollout.debug_data import save_debug_rollout_prompt_progress
-
-                save_debug_rollout_prompt_progress(
-                    args,
-                    list(completed_samples),
-                    prompt_key=prompt_key,
-                    target_size=target_group_size,
-                )
+                save_task = asyncio.create_task(_save_prompt_progress_async(list(completed_samples)))
+                pending_save_tasks.add(save_task)
+                save_task.add_done_callback(pending_save_tasks.discard)
         except Exception as exc:
-            logger.warning(f"{log_prefix} Failed incremental per-sample prompt save: {exc}")
+            logger.warning(f"{log_prefix} Failed scheduling incremental per-sample prompt save: {exc}")
 
     results: list[Any] = [None] * len(group)
     pending_slots: list[tuple[int, asyncio.Task]] = []
@@ -277,25 +296,37 @@ async def generate_and_rm_group(
         current_sampling_params = sampling_params.copy()
         if getattr(args, "sglang_enable_deterministic_inference", False):
             current_sampling_params["sampling_seed"] = args.rollout_seed + idx
-        task = asyncio.create_task(generate_and_rm(state, sample, current_sampling_params, evaluation=evaluation))
+        task = asyncio.create_task(
+            generate_and_rm(
+                state,
+                sample,
+                current_sampling_params,
+                evaluation=evaluation,
+                rollout_id=rollout_id,
+            )
+        )
         if sample_done_callback is not None or save_incremental:
             # fires on success, exception, and cancellation, so in-flight accounting is conserved
             task.add_done_callback(_on_task_done)
         pending_slots.append((idx, task))
 
-    if pending_slots:
-        tasks = [task for _, task in pending_slots]
-        try:
-            gathered = await asyncio.gather(*tasks)
-        except BaseException:
-            # cancel siblings and let them settle: the group returns only after every
-            # sample task is done, so no orphan generation or in-flight credit outlives it
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
-        for (slot_idx, _), res in zip(pending_slots, gathered, strict=True):
-            results[slot_idx] = res
+    try:
+        if pending_slots:
+            tasks = [task for _, task in pending_slots]
+            try:
+                gathered = await asyncio.gather(*tasks)
+            except BaseException:
+                # cancel siblings and let them settle: the group returns only after every
+                # sample task is done, so no orphan generation or in-flight credit outlives it
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            for (slot_idx, _), res in zip(pending_slots, gathered, strict=True):
+                results[slot_idx] = res
+    finally:
+        if pending_save_tasks:
+            await asyncio.gather(*tuple(pending_save_tasks), return_exceptions=True)
 
     group = results
     logger.debug(f"{log_prefix} [group] All {len(group)} samples completed")

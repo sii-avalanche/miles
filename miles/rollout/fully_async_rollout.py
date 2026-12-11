@@ -83,15 +83,31 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         self._producer_resumed.set()
         self._output: DataBuffer | None = None
         self._published_versions: dict[str | None, int] = {}
+        self._last_train_rollout_id: int | None = None
 
     def set_weight_version(self, version: int, trainer_model_id: str | None = None) -> None:
         self._published_versions[trainer_model_id] = version
         if self._output is not None:
             self._output.report_pool("weight_published", current_version=version, trainer_model_id=trainer_model_id)
 
+    def _current_step_id(self, prompt_group: list[Sample]) -> int:
+        model_id = prompt_group[0].trainer_model_id if prompt_group else None
+        if model_id in self._published_versions:
+            return self._published_versions[model_id]
+        if self._published_versions:
+            return max(self._published_versions.values())
+        if self._last_train_rollout_id is not None:
+            return self._last_train_rollout_id
+        return int(getattr(self.args, "start_rollout_id", 0) or 0)
+
     async def __call__(self, input: RolloutFnInput) -> RolloutFnOutput:
         if input.evaluation:
             return await self._call_eval(input)
+        self._last_train_rollout_id = input.rollout_id
+        if input.weight_version is not None:
+            prev_ver = self._published_versions.get(input.trainer_model_id)
+            if prev_ver is None or input.weight_version > prev_ver:
+                self._published_versions[input.trainer_model_id] = input.weight_version
         if self._worker is None:
             default_buffer_cls = (
                 DefaultMultiDataBuffer if resolve_megatron_config(self.args).is_multi_policy else DefaultDataBuffer
@@ -146,6 +162,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             sampling_params=self.state.sampling_params.copy(),
             evaluation=False,
             sample_done_callback=self._scheduler.sample_done_callback,
+            rollout_id=self._current_step_id(prompt_group),
         )
         return DataBufferInput(prompt_group=prompt_group, group=result)
 
@@ -212,7 +229,8 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             try:
                 from miles.ray.rollout.debug_data import load_debug_rollout_groups
 
-                resumed_groups = load_debug_rollout_groups(
+                resumed_groups = await asyncio.to_thread(
+                    load_debug_rollout_groups,
                     args,
                     rollout_id=input.rollout_id,
                     max_groups=target_data_size,
@@ -257,7 +275,8 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                 try:
                     from miles.ray.rollout.debug_data import save_debug_rollout_group
 
-                    save_debug_rollout_group(
+                    await asyncio.to_thread(
+                        save_debug_rollout_group,
                         args,
                         entry.group,
                         rollout_id=input.rollout_id,

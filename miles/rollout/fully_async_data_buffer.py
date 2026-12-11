@@ -20,6 +20,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -249,6 +250,22 @@ class DefaultDataBuffer(DataBuffer):
             logger.info("Restored %d cached finished groups from %s", loaded, self._cache_dir)
             self.report_pool("restore")
 
+    @staticmethod
+    def _materialize_entry_for_disk(entry: DataBufferInput) -> DataBufferInput:
+        """Convert Samples through to_dict()/from_dict() so transient SampleReplaySpool
+        handles are materialized (preserving R3, SC top-k, and RolloutSamplingMask)
+        before saving group_*.pt to disk."""
+
+        def _clone_sample(s: Sample) -> Sample:
+            return Sample.from_dict(s.to_dict())
+
+        materialized_group: Group = [
+            [_clone_sample(sub) for sub in item] if isinstance(item, list) else _clone_sample(item)
+            for item in entry.group
+        ]
+        materialized_prompts = [_clone_sample(s) for s in entry.prompt_group]
+        return DataBufferInput(prompt_group=materialized_prompts, group=materialized_group)
+
     def _persist_group(self, entry: DataBufferInput) -> Path | None:
         if self._cache_dir is None:
             return None
@@ -256,7 +273,8 @@ class DefaultDataBuffer(DataBuffer):
         target = self._cache_dir / name
         tmp = self._cache_dir / f".{name}.tmp"
         try:
-            torch.save(entry, tmp)
+            disk_entry = self._materialize_entry_for_disk(entry)
+            torch.save(disk_entry, tmp)
             os.replace(tmp, target)
             return target
         except Exception as exc:
@@ -327,18 +345,23 @@ class DefaultDataBuffer(DataBuffer):
             cleanup_samples_replay_spool(input.group)
             return
 
-        async with self._cond:
-            while len(self._buffer) >= self._capacity:
-                await self._cond.wait()
-            self._buffer.append(input)
-            self._entry_cache_paths.append(self._persist_group(input))
-            stats = group_weight_version_stats(input.group)
-            mixed = int(stats.oldest_version != stats.newest_version)
-            self._queued_versions.append((stats.oldest_version, mixed))
-            self._version_counts[stats.oldest_version] += 1
-            self._mixed_groups += mixed
-            self.report_pool("put")
-            self._cond.notify_all()
+        cache_path = await asyncio.to_thread(self._persist_group, input) if self._cache_dir is not None else None
+        try:
+            async with self._cond:
+                while len(self._buffer) >= self._capacity:
+                    await self._cond.wait()
+                self._buffer.append(input)
+                self._entry_cache_paths.append(cache_path)
+                stats = group_weight_version_stats(input.group)
+                mixed = int(stats.oldest_version != stats.newest_version)
+                self._queued_versions.append((stats.oldest_version, mixed))
+                self._version_counts[stats.oldest_version] += 1
+                self._mixed_groups += mixed
+                self.report_pool("put")
+                self._cond.notify_all()
+        except BaseException:
+            self._remove_cached_group(cache_path)
+            raise
 
     def _preput_filter(self, input: DataBufferInput) -> bool:
         output = apply_aborted_filter(self._args, input.group)

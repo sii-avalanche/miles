@@ -33,6 +33,7 @@ class ScoreCenteringInputs:
     mis_low: float = 0.5
     mis_high: float = 5.0
     state_kl_mask_threshold: float | None = None
+    active_mask: torch.Tensor | None = None
     eps: float = 1e-6
 
     def __post_init__(self) -> None:
@@ -44,6 +45,10 @@ class ScoreCenteringInputs:
             or self.train_head_log_probs.shape[0] != self.train_log_probs.shape[0]
             or self.rollout_head_log_probs.shape != self.train_head_log_probs.shape
             or self.head_mask.shape != self.train_head_log_probs.shape
+            or (
+                self.active_mask is not None
+                and (self.active_mask.shape != self.train_log_probs.shape or self.active_mask.dtype != torch.bool)
+            )
         ):
             raise ValueError("Score-centering sample tensors must be [tokens] and head tensors [tokens, candidates]")
 
@@ -80,7 +85,7 @@ def score_centering_loss(inputs: ScoreCenteringInputs) -> tuple[torch.Tensor, Sc
         not math.isfinite(inputs.state_kl_mask_threshold) or inputs.state_kl_mask_threshold < 0
     ):
         raise ValueError("Score-centering state KL mask threshold must be finite and non-negative")
-    active = inputs.advantages.detach() != 0
+    active = inputs.active_mask if inputs.active_mask is not None else (inputs.advantages.detach() != 0)
     train_head = sanitize_head_log_probs(inputs.train_head_log_probs, inputs.head_mask, active)
     rollout_head = sanitize_head_log_probs(inputs.rollout_head_log_probs, inputs.head_mask, active)
     with torch.no_grad():

@@ -167,7 +167,24 @@ class MilesRouter:
         if body is not None:
             headers = {k: v for k, v in headers.items() if k.lower() not in ("content-length", "transfer-encoding")}
 
-        retryable_errors = (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError, httpx.WriteError)
+        is_idempotent = request.method.upper() in ("GET", "HEAD", "OPTIONS")
+        retryable_errors: tuple[type[Exception], ...] = (
+            (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.PoolTimeout,
+                httpx.ReadError,
+                httpx.RemoteProtocolError,
+                httpx.WriteError,
+            )
+            if is_idempotent
+            else (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.PoolTimeout,
+            )
+        )
+        transport_errors = (httpx.TransportError, httpx.RemoteProtocolError)
         max_attempts = 3
         last_exc: Exception | None = None
         try:
@@ -181,12 +198,15 @@ class MilesRouter:
                         "status_code": response.status_code,
                         "headers": dict(response.headers),
                     }
-                except retryable_errors as exc:
+                except transport_errors as exc:
                     last_exc = exc
+                    can_retry = isinstance(exc, retryable_errors) and attempt < max_attempts
                     logger.warning(
-                        f"[miles-router] Transient {type(exc).__name__} on {request.method} {url} "
-                        f"(attempt {attempt}/{max_attempts}): {exc}"
+                        f"[miles-router] Upstream {type(exc).__name__} on {request.method} {url} "
+                        f"(attempt {attempt}/{max_attempts}, retry={can_retry}): {exc}"
                     )
+                    if not isinstance(exc, retryable_errors):
+                        break
                     if attempt < max_attempts:
                         await asyncio.sleep(0.2 * attempt)
             return {

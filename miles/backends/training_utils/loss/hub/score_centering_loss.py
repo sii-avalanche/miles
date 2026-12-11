@@ -174,22 +174,6 @@ def _regularization(
     return loss, metrics
 
 
-def _state_kl(
-    train_head: torch.Tensor,
-    rollout_head: torch.Tensor,
-    head_mask: torch.Tensor,
-    active: torch.Tensor,
-    eps: float = 1e-6,
-) -> torch.Tensor:
-    with torch.no_grad():
-        p = train_head.exp().masked_fill(~head_mask, 0.0)
-        q = rollout_head.exp().masked_fill(~head_mask, 0.0)
-        head_kl = torch.where(head_mask & (q > 0), q * (rollout_head - p.clamp_min(eps).log()), 0.0).sum(-1)
-        q_tail, p_tail = (1 - q.sum(-1)).clamp_min(0.0), (1 - p.sum(-1)).clamp_min(eps)
-        tail_kl = torch.where(q_tail > eps, q_tail * (q_tail.clamp_min(eps).log() - p_tail.log()), 0.0)
-        return torch.where(active, (head_kl + tail_kl).clamp_min(0.0), 0.0)
-
-
 def score_centering_loss_function(
     args: Namespace,
     batch: RolloutBatch,
@@ -212,15 +196,9 @@ def score_centering_loss_function(
     ids = _local_candidates(args, batch, "rollout_topk_token_ids", logits.device)
     head = _local_candidates(args, batch, "rollout_topk_log_probs", logits.device)
     head_mask = (ids >= 0) & active.unsqueeze(-1)
-    state_kl = _state_kl(selected[:, 1:].detach(), head.detach(), head_mask, active)
     state_kl_threshold = getattr(args, "score_centering_state_kl_mask_threshold", None)
-    if state_kl_threshold is not None:
-        if not math.isfinite(state_kl_threshold) or state_kl_threshold < 0:
-            raise ValueError("--score-centering-state-kl-mask-threshold must be finite and non-negative")
-        state_masked = active & (state_kl > state_kl_threshold)
-        advantages = torch.where(state_masked, 0.0, advantages)
-    else:
-        state_masked = torch.zeros_like(active)
+    if state_kl_threshold is not None and (not math.isfinite(state_kl_threshold) or state_kl_threshold < 0):
+        raise ValueError("--score-centering-state-kl-mask-threshold must be finite and non-negative")
     token_loss, metrics = score_centering_loss(
         ScoreCenteringInputs(
             train_log_probs=selected[:, 0],
@@ -233,19 +211,19 @@ def score_centering_loss_function(
             tis_clip=args.score_centering_tis_clip,
             mis_low=args.score_centering_mis_low,
             mis_high=args.score_centering_mis_high,
-            state_kl_mask_threshold=getattr(args, "score_centering_state_kl_mask_threshold", None),
+            state_kl_mask_threshold=state_kl_threshold,
+            active_mask=active,
         ),
     )
     pg_loss = sum_of_sample_mean(token_loss)
     entropy = torch.cat(probabilities["entropy"]) if "entropy" in probabilities else None
     kl_log_probs = torch.cat(probabilities["kl_log_probs"]) if args.use_kl_loss else None
+    reg_active = active & ~metrics.state_kl_masked.bool() if state_kl_threshold is not None else active
     loss, log = _regularization(
-        args, batch, entropy, selected[:, 0], rollout, active, sum_of_sample_mean, kl_log_probs
+        args, batch, entropy, selected[:, 0], rollout, reg_active, sum_of_sample_mean, kl_log_probs
     )
     loss = loss + pg_loss
     log.update({key: sum_of_sample_mean(value).detach() for key, value in metrics.as_log_dict().items()})
-    log["sc_state_kl"] = sum_of_sample_mean(state_kl).detach()
-    log["sc_state_kl_masked"] = sum_of_sample_mean(state_masked.to(state_kl.dtype)).detach()
     log.update(loss=loss.detach(), pg_loss=pg_loss.detach())
     train_log_probs = torch.where(active, selected[:, 0].detach(), 0.0)
     abs_diff = (train_log_probs - rollout).abs()
