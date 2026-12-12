@@ -3140,6 +3140,8 @@ def parse_args(add_custom_arguments=None, entry="train", preprocess_args=None):
                 linear_attn_config = getattr(text_config, "linear_attn_config", None)
                 kda_layers = set((linear_attn_config or {}).get("kda_layers") or [])
                 args.rollout_indexer_topk_num_streams = text_config.num_hidden_layers - len(kda_layers)
+            elif args.compress_ratios and 4 in args.compress_ratios:
+                args.rollout_indexer_topk_num_streams = sum(1 for r in args.compress_ratios if r == 4)
 
         # TODO: unify this .rank and .world_size w/ indep_dp logics
         args.rank = 0

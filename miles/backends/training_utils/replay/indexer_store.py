@@ -142,6 +142,12 @@ def fill_local_indexer(args, models, iterators, microbatches, rollout_data, mana
     for it in iterators:
         it.reset()
     stream_count = args.rollout_indexer_topk_num_streams
+    if stream_count is None:
+        ratios = getattr(args, "compress_ratios", None) or getattr(args, "csa_compress_ratios", None)
+        if ratios and 4 in ratios:
+            stream_count = sum(1 for r in ratios if r == 4)
+        else:
+            stream_count = len(manager.replays)
     width = args.dsa_indexer_topk
     replay_streams: list[tuple[object, int]] = []
     for replay_idx, replay in enumerate(manager.replays):
