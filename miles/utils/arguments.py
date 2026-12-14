@@ -20,6 +20,7 @@ from miles.backends.sglang_utils.arguments import validate_args as sglang_valida
 from miles.dashboard.args import add_dashboard_arguments, validate_dashboard_args
 from miles.ray.specs.train import compute_trainer_ids, external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
+from miles.rollout.filter_hub.fireflash_length_bonus import validate_fireflash_args
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType
 from miles.utils.env_report.launcher_report import LAUNCHER_REPORT_ENV_VAR
@@ -1746,6 +1747,33 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             parser.add_argument("--score-centering-mis-low", type=float, default=0.5)
             parser.add_argument("--score-centering-mis-high", type=float, default=5.0)
             parser.add_argument("--score-centering-state-kl-mask-threshold", type=float, default=None)
+            parser.add_argument(
+                "--fireflash-length-bonus-max",
+                type=float,
+                default=0.0,
+                help="Maximum FireFlash concise-solution length bonus added to passing rollouts (0 disables).",
+            )
+            parser.add_argument(
+                "--fireflash-success-offset",
+                action="store_true",
+                default=False,
+                help="Map full-pass rewards (R >= 1) to 1.5 and partial credit (0 < R < 1) to 0.5*R before length bonus.",
+            )
+            parser.add_argument(
+                "--fireflash-all-pass-keep-prob",
+                type=float,
+                default=0.0,
+                help=(
+                    "Probability in [0, 1] of retaining length-diverse all-pass groups for length compression "
+                    "(automatically upgrades plain zero-std dynamic sampling filters to apply_fireflash_dynamic_filter)."
+                ),
+            )
+            parser.add_argument(
+                "--fireflash-all-pass-len-ratio",
+                type=float,
+                default=1.25,
+                help="Minimum max_len / min_len ratio required to retain an all-pass group for length compression.",
+            )
             parser.add_argument(
                 "--kl-loss-type",
                 type=str,
@@ -4109,6 +4137,7 @@ def miles_validate_args(args):
         validate_skip_actor_forward_only(args)
 
     validate_score_centering_args(args)
+    validate_fireflash_args(args)
 
     _maybe_apply_dumper_overrides(args)
 
