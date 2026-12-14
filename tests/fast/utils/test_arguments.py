@@ -68,6 +68,7 @@ _NOT_ACTUALLY_SECRET_ARG_NAMES = frozenset(
         "metadata_key",
         "opd_teacher_key",
         "reward_key",
+        "sample_mixer_domain_key",
         "tool_key",
     }
 )
