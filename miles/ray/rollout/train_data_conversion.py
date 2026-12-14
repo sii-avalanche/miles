@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 import torch
@@ -294,6 +295,35 @@ def _reward_group_segments(args: Any, samples: list[Sample], prompt_group_sizes:
     return [list(range(len(samples)))]
 
 
+def group_rollout_segments(
+    samples: Sequence[Sample],
+    segment_indices: Iterable[int],
+    rewards: Sequence[float],
+) -> list[tuple[int | tuple[str, int], list[int], float]]:
+    """Group flattened row indices by rollout identity and validate shared rollout reward."""
+    segments_by_rollout_key: dict[int | tuple[str, int], list[int]] = {}
+    for segment_index in segment_indices:
+        sample = samples[segment_index]
+        if sample.rollout_id is not None:
+            rollout_key: int | tuple[str, int] = sample.rollout_id
+        elif sample.index is not None:
+            rollout_key = sample.index
+        else:
+            rollout_key = ("row", segment_index)
+        segments_by_rollout_key.setdefault(rollout_key, []).append(segment_index)
+
+    grouped: list[tuple[int | tuple[str, int], list[int], float]] = []
+    for rollout_key, rollout_segments in segments_by_rollout_key.items():
+        sibling_rewards = [rewards[segment_index] for segment_index in rollout_segments]
+        if any(reward != sibling_rewards[0] for reward in sibling_rewards[1:]):
+            raise ValueError(
+                f"all samples in rollout {rollout_key!r} must share one reward; "
+                f"rows {rollout_segments} have rewards {sibling_rewards}"
+            )
+        grouped.append((rollout_key, rollout_segments, float(sibling_rewards[0])))
+    return grouped
+
+
 def _normalize_rewards_by_rollout(
     args: Any,
     samples: list[Sample],
@@ -306,29 +336,8 @@ def _normalize_rewards_by_rollout(
 
     normalized_rewards = torch.empty(len(raw_rewards), dtype=torch.float)
     for prompt_segments in _reward_group_segments(args, samples, prompt_group_sizes):
-        segments_by_rollout_key: dict[int | tuple[str, int], list[int]] = {}
-        for segment_index in prompt_segments:
-            sample = samples[segment_index]
-            if sample.rollout_id is not None:
-                rollout_key = sample.rollout_id
-            elif sample.index is not None:
-                rollout_key = sample.index
-            else:
-                rollout_key = ("row", segment_index)
-            segments_by_rollout_key.setdefault(rollout_key, []).append(segment_index)
-
-        rollout_segment_groups = list(segments_by_rollout_key.items())
-        shared_rewards: list[float] = []
-        for rollout_key, rollout_segments in rollout_segment_groups:
-            sibling_rewards = [raw_rewards[segment_index] for segment_index in rollout_segments]
-            if any(reward != sibling_rewards[0] for reward in sibling_rewards[1:]):
-                raise ValueError(
-                    f"all samples in rollout {rollout_key!r} must share one reward; "
-                    f"rows {rollout_segments} have rewards {sibling_rewards}"
-                )
-            shared_rewards.append(sibling_rewards[0])
-
-        rollout_rewards = torch.tensor(shared_rewards, dtype=torch.float)
+        rollout_groups = group_rollout_segments(samples, prompt_segments, raw_rewards)
+        rollout_rewards = torch.tensor([reward for _, _, reward in rollout_groups], dtype=torch.float)
         baseline = rollout_rewards.mean() if args.quantile_k is None else rollout_rewards.quantile(args.quantile_k)
         normalized_rollout_rewards = rollout_rewards - baseline
         if (
@@ -340,8 +349,8 @@ def _normalize_rewards_by_rollout(
             if rollout_std > 0:
                 normalized_rollout_rewards = normalized_rollout_rewards / (rollout_std + 1e-6)
 
-        for (_, rollout_segments), normalized_reward in zip(
-            rollout_segment_groups, normalized_rollout_rewards.tolist(), strict=True
+        for (_, rollout_segments, _), normalized_reward in zip(
+            rollout_groups, normalized_rollout_rewards.tolist(), strict=True
         ):
             for segment_index in rollout_segments:
                 normalized_rewards[segment_index] = normalized_reward
@@ -359,14 +368,27 @@ def _post_process_rewards(
         return f(args, samples)
 
     raw_rewards = [sample.get_reward_value(args) for sample in samples]
+    shaped_rewards = raw_rewards
+    if (getattr(args, "fireflash_length_bonus_max", 0.0) or 0.0) > 0 or getattr(
+        args, "fireflash_success_offset", False
+    ):
+        from miles.rollout.filter_hub.fireflash_length_bonus import shape_rewards_with_fireflash
+
+        shaped_rewards = shape_rewards_with_fireflash(
+            args,
+            samples,
+            shaped_rewards,
+            _reward_group_segments(args, samples, prompt_group_sizes),
+        )
+
     if (
         args.advantage_estimator in ["grpo", "gspo", "reinforce_plus_plus_baseline", "cispo"]
         and args.rewards_normalization
     ):
-        normalized_rewards = _normalize_rewards_by_rollout(args, samples, raw_rewards, prompt_group_sizes)
+        normalized_rewards = _normalize_rewards_by_rollout(args, samples, shaped_rewards, prompt_group_sizes)
         return raw_rewards, normalized_rewards
 
-    return raw_rewards, raw_rewards
+    return raw_rewards, shaped_rewards
 
 
 def split_train_data_by_dp(args, data: dict[str, Any], train_parallel_config: dict | None):
